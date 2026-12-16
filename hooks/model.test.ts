@@ -1,11 +1,13 @@
 import { expect, test } from 'claude-code/testing'
 
 import type { Reading, RotateTo, View } from '../types'
-import { DEFAULT_FOOTER, accountsDir, agoText, availableNow, blockedAdvice, braille, browsersFrom, chromeNote, credentialFrom, credentialsFile, footerStyleFrom, healthOf, identityFromProfile, isNoBrowser, isPolicyRefusal, isUnansweredCall, isSpent, keychainItem, nextReset, pickStart, pickTarget, pie, roomOf, readingAge, readingFromUsage, restartSteps, retryAfter, scopeOf, rotateToFrom, shouldLeave, slotFromEnv, spentReading, roomColor, startWhy, storageDir, stuckText, usageReadAt, windowPct, withModelWeeks } from './model'
+import { DEFAULT_FOOTER, DEFAULT_LEAVE_AT, isAtLimit, leaveAtFrom, pickMove, pickReserve, accountsDir, asksAccount, canConnectChrome, canMove, dialogProblem, dialogText, isEnvOn, isOwnerRefusal, refusedText, unconnectableKind, agoText, availableNow, blockedAdvice, braille, browsersFrom, browsersIn, chromeNote, credentialFrom, credentialsFile, footerStyleFrom, healthOf, identityFromProfile, isChromeOnPick, isNoBrowser, isPolicyRefusal, isUnansweredCall, isSpent, keychainItem, nextReset, pickStart, pickTarget, pie, roomOf, readingAge, readingFromUsage, restartSteps, retryAfter, scopeOf, rotateToFrom, shouldLeave, slotFromEnv, spentReading, roomColor, startWhy, storageDir, stuckText, usageReadAt, windowPct, withModelWeeks } from './model'
 
 const NOW = Date.parse('2026-10-12T10:00:00Z')
 const LATER = '2026-10-12T12:00:00Z'
 const WEEK_END = '2026-10-18T03:00:00Z'
+/** The leave marks most tests here were written against: 10% of the 5-hour window, 5% of the week. */
+const LEAVE = { session: 10, week: 5 }
 
 function view(
   readings: Record<string, [number, number]>,
@@ -27,6 +29,7 @@ function view(
     footer: DEFAULT_FOOTER,
     rotateTo,
     startOn: 'login',
+    leaveAt: LEAVE,
     hasFontBlocks: false,
   }
 }
@@ -36,6 +39,47 @@ test('leaves at 90% of the 5-hour window or 95% of the week, and not before', ()
   expect(shouldLeave(view({ '1': [90, 10] }), NOW)).toBe(true)
   expect(shouldLeave(view({ '1': [10, 95] }), NOW)).toBe(true)
   expect(shouldLeave(view({ '1': [0, 0] }, { '1': { kind: 'login-needed', why: 'x' } }), NOW)).toBe(true)
+})
+
+test('by default leaves at 10% of the 5-hour window or 1% of the week left; the marks are the pane\'s to pick', () => {
+  const v = (five: number, week: number) => ({ ...view({ '1': [five, week] }), leaveAt: DEFAULT_LEAVE_AT })
+  expect(shouldLeave(v(89, 98.9), NOW)).toBe(false)
+  expect(shouldLeave(v(90, 10), NOW)).toBe(true)
+  expect(shouldLeave(v(10, 99), NOW)).toBe(true)
+  expect(shouldLeave({ ...v(96, 10), leaveAt: { session: 1, week: 1 } }, NOW)).toBe(false)
+  expect(shouldLeave({ ...v(10, 91), leaveAt: { session: 1, week: 10 } }, NOW)).toBe(true)
+  expect(leaveAtFrom(undefined)).toEqual({ session: 10, week: 1 })
+  expect(leaveAtFrom({ session: 5, week: 10 })).toEqual({ session: 5, week: 10 })
+  // A part that is none of the choices is the default's.
+  expect(leaveAtFrom({ session: 50, week: '5' })).toEqual({ session: 10, week: 1 })
+})
+
+test('with every login past its marks the session moves only once its own is at its limit, to the one with the most room before its limit', () => {
+  const all = view({ '1': [93, 40], '2': [30, 99.5], '3': [96, 50], '4': [100, 20] })
+  expect(pickTarget(all, NOW)).toBeUndefined()
+  // Past its mark but short of its limit: the session stays, and uses this login's room first.
+  expect(pickMove(all, NOW)).toBeUndefined()
+  expect(pickReserve(all, NOW)?.id).toBe('3')
+  // At its limit, read or marked by a hit: on to 3, with 4% left, not 2 with half a percent of its week, nor 4 at its limit.
+  const hit = { ...all, readings: { ...all.readings, '1': spentReading(all.readings['1'], NOW) } }
+  expect(isAtLimit(hit.readings['1'], NOW)).toBe(true)
+  expect(pickMove(hit, NOW)?.id).toBe('3')
+  // Out of its sign-in, the same.
+  expect(pickMove({ ...all, health: { ...all.health, '1': { kind: 'login-needed', why: 'x' } } }, NOW)?.id).toBe('3')
+  // A press, Rotate now, moves on once the login in use is past its mark.
+  expect(pickMove(all, NOW, true)?.id).toBe('3')
+  expect(pickMove(view({ '1': [50, 40], '2': [95, 40] }), NOW, true)).toBeUndefined()
+  // A login with room comes first, reserve or not.
+  expect(pickMove({ ...hit, readings: { ...hit.readings, '2': { fiveHour: { pct: 10, resetsAt: LATER }, sevenDay: { pct: 20, resetsAt: WEEK_END }, at: NOW } } }, NOW)?.id).toBe('2')
+  // None left before its limit: none.
+  expect(pickMove(view({ '1': [100, 40], '2': [100, 30] }), NOW)).toBeUndefined()
+})
+
+test('a limit hit fills the week where its room, weighed as five times the 5-hour window\'s, is the less: the turn more likely ran out of week', () => {
+  const r = (five: number, week: number) => ({ fiveHour: { pct: five, resetsAt: LATER }, sevenDay: { pct: week, resetsAt: WEEK_END }, at: NOW - 1 })
+  expect(spentReading(r(30, 99.5), NOW)).toMatchObject({ fiveHour: { pct: 30 }, sevenDay: { pct: 100 } })
+  expect(spentReading(r(40, 60), NOW)).toMatchObject({ fiveHour: { pct: 100 }, sevenDay: { pct: 60 } })
+  expect(spentReading(r(97, 99.5), NOW)).toMatchObject({ fiveHour: { pct: 100 }, sevenDay: { pct: 99.5 } })
 })
 
 test('picks the signed-in login with the most room, never a spent or locked one', () => {
@@ -50,14 +94,14 @@ test('picks the signed-in login with the most room, never a spent or locked one'
 test('ranks logins by what they can serve now: the 5-hour room, nothing once the week is spent', () => {
   // A fresh session with a busy week beats a half-used session with a fresh week.
   expect(pickTarget(view({ '1': [95, 50], '2': [10, 80], '3': [50, 0] }), NOW)?.id).toBe('2')
-  expect(availableNow({ fiveHour: { pct: 10, resetsAt: LATER }, sevenDay: { pct: 80, resetsAt: WEEK_END }, at: NOW }, NOW)).toBe(90)
-  expect(availableNow({ fiveHour: { pct: 10, resetsAt: LATER }, sevenDay: { pct: 96, resetsAt: WEEK_END }, at: NOW }, NOW)).toBe(0)
+  expect(availableNow({ fiveHour: { pct: 10, resetsAt: LATER }, sevenDay: { pct: 80, resetsAt: WEEK_END }, at: NOW }, NOW, LEAVE)).toBe(90)
+  expect(availableNow({ fiveHour: { pct: 10, resetsAt: LATER }, sevenDay: { pct: 96, resetsAt: WEEK_END }, at: NOW }, NOW, LEAVE)).toBe(0)
   // Nor once the Fable week is spent, for a session on Fable; one on another model has the 5-hour room.
   const fableSpent = { fiveHour: { pct: 10, resetsAt: LATER }, sevenDay: { pct: 50, resetsAt: WEEK_END }, models: { Fable: { pct: 96, resetsAt: WEEK_END } }, at: NOW }
-  expect(availableNow(fableSpent, NOW, 'Fable')).toBe(0)
-  expect(availableNow(fableSpent, NOW)).toBe(90)
+  expect(availableNow(fableSpent, NOW, LEAVE, 'Fable')).toBe(0)
+  expect(availableNow(fableSpent, NOW, LEAVE)).toBe(90)
   // Reset since it was read: unknown, which the rotation counts as fresh.
-  expect(availableNow({ fiveHour: { pct: 97, resetsAt: LATER }, at: NOW }, Date.parse(LATER) + 1)).toBeUndefined()
+  expect(availableNow({ fiveHour: { pct: 97, resetsAt: LATER }, at: NOW }, Date.parse(LATER) + 1, LEAVE)).toBeUndefined()
   expect(pickTarget(view({ '1': [95, 50], '2': [97, 10] }), NOW + 3 * 3600_000)?.id).toBe('2')
 })
 
@@ -84,7 +128,7 @@ test('a login whose plan reports no 5-hour window is ranked by its week: its roo
   v.readings['2'] = weekOnly(60, '2026-10-16T03:00:00Z')
   v.readings['3'] = weekOnly(20, '2026-10-14T03:00:00Z')
   // Not 100% free each, which left the first on the list.
-  expect(roomOf(v.readings['2'], NOW)).toBe(40)
+  expect(roomOf(v.readings['2'], NOW, LEAVE)).toBe(40)
   expect(pickTarget(v, NOW)?.id).toBe('3')
   v.readings['3'] = weekOnly(80, '2026-10-14T03:00:00Z')
   expect(pickTarget(v, NOW)?.id).toBe('2')
@@ -97,7 +141,7 @@ test('a login whose plan reports no 5-hour window is ranked by its week: its roo
   mixed.readings['2'] = weekOnly(70)
   expect(pickTarget(mixed, NOW)?.id).toBe('3')
   // A 5-hour window that reset since its reading stays fresh, not its week's room.
-  expect(roomOf({ fiveHour: { pct: 97, resetsAt: LATER }, sevenDay: { pct: 60, resetsAt: WEEK_END }, at: NOW }, Date.parse(LATER) + 1)).toBeUndefined()
+  expect(roomOf({ fiveHour: { pct: 97, resetsAt: LATER }, sevenDay: { pct: 60, resetsAt: WEEK_END }, at: NOW }, Date.parse(LATER) + 1, LEAVE)).toBeUndefined()
 })
 
 test('a limit hit before the usage shows it fills the window that limits the login, keeping its reset', () => {
@@ -150,10 +194,10 @@ test('a Fable session leaves at 95% of the Fable week and picks by the smaller r
   // Account 2 has the most week left, but only 6% of its Fable week.
   expect(pickTarget(onFable, NOW)?.id).toBe('3')
   expect(pickTarget(opus, NOW)?.id).toBe('2')
-  expect(roomOf(readings['2'], NOW, 'Fable')).toBe(6)
-  expect(roomOf(readings['2'], NOW)).toBe(90)
+  expect(roomOf(readings['2'], NOW, LEAVE, 'Fable')).toBe(6)
+  expect(roomOf(readings['2'], NOW, LEAVE)).toBe(90)
   // With a 5-hour window, the smaller of what it can serve now and the Fable week.
-  expect(roomOf({ fiveHour: { pct: 10, resetsAt: LATER }, sevenDay: { pct: 30, resetsAt: WEEK_END }, models: fable(70), at: NOW }, NOW, 'Fable')).toBe(30)
+  expect(roomOf({ fiveHour: { pct: 10, resetsAt: LATER }, sevenDay: { pct: 30, resetsAt: WEEK_END }, models: fable(70), at: NOW }, NOW, LEAVE, 'Fable')).toBe(30)
 })
 
 test('the next account frees up once the last of its spent windows resets: a window with room, soon as it resets, frees nothing', () => {
@@ -182,8 +226,8 @@ test('a turn on Fable that hits a limit fills the Fable week where it is the ful
   expect(spentReading(five, NOW, 'Fable')).toEqual({ ...five, fiveHour: { pct: 100, resetsAt: LATER } })
   // The week fuller than the Fable week: the turn more likely ran out of week, which sessions on other models must see too.
   const week = { fiveHour: { pct: 20, resetsAt: LATER }, sevenDay: { pct: 94, resetsAt: WEEK_END }, models: { Fable: { pct: 30, resetsAt: WEEK_END } }, at: NOW }
-  expect(spentReading(week, NOW, 'Fable')).toEqual({ ...week, fiveHour: { pct: 100, resetsAt: LATER } })
-  expect(isSpent(spentReading(week, NOW, 'Fable'), NOW)).toBe(true)
+  expect(spentReading(week, NOW, 'Fable')).toEqual({ ...week, sevenDay: { pct: 100, resetsAt: WEEK_END } })
+  expect(isSpent(spentReading(week, NOW, 'Fable'), NOW, LEAVE)).toBe(true)
   // Level, as all are once the windows reset: no reason to single the Fable week out.
   const level = { fiveHour: { pct: 0 }, sevenDay: { pct: 0, resetsAt: WEEK_END }, models: { Fable: { pct: 0, resetsAt: WEEK_END } }, at: NOW }
   expect(spentReading(level, NOW, 'Fable')).toEqual({ ...level, fiveHour: { pct: 100 } })
@@ -298,7 +342,7 @@ test('a stored rotation choice is kept when known, else the soonest reset', () =
 test('a window whose reset time has passed since its reading is unknown, and not spent', () => {
   expect(windowPct({ pct: 97, resetsAt: LATER }, Date.parse(LATER) + 1)).toBeUndefined()
   expect(windowPct({ pct: 97, resetsAt: LATER }, NOW)).toBe(97)
-  expect(isSpent({ fiveHour: { pct: 97, resetsAt: LATER }, at: NOW }, Date.parse(LATER) + 1)).toBe(false)
+  expect(isSpent({ fiveHour: { pct: 97, resetsAt: LATER }, at: NOW }, Date.parse(LATER) + 1, LEAVE)).toBe(false)
 })
 
 test('reads the usage endpoint body as /usage serves it', () => {
@@ -456,6 +500,12 @@ test('reads a Retry-After header as seconds or an HTTP date, from now', () => {
 })
 
 test('counts the browsers Claude in Chrome lists, and knows its words for none answering', () => {
+  // With several, Claude Code adds words of its own: the list is whichever block is one.
+  const two = '[{"deviceId":"a"},{"deviceId":"b"}]'
+  expect(browsersIn([{ text: two }, { text: '2 browsers are connected. Use select_browser to pick one.' }])).toBe(2)
+  expect(browsersIn([{ text: '2 browsers are connected. Use select_browser to pick one.' }, { text: two }])).toBe(2)
+  expect(browsersIn([{ text: 'Browser extension is not connected.' }])).toBeUndefined()
+  expect(browsersIn([])).toBeUndefined()
   expect(browsersFrom('[{"deviceId":"d","name":"Browser 1","osPlatform":"macOS","isLocal":true}]')).toBe(1)
   expect(browsersFrom('[]')).toBe(0)
   expect(browsersFrom('Browser extension is not connected.')).toBeUndefined()
@@ -477,6 +527,15 @@ test('the notes about Claude in Chrome say what the mod does now and what to tel
       "End your turn now: you'll get a message once it's connected. Don't suggest /login: it doesn't fix this.",
   )
   expect(chromeNote(base, 'held')).toMatch(/^The account-rotator mod is connecting Claude in Chrome as Claude account 1 \(one@example\.com\).* End your turn now/)
+  // Tried for the extension, the account it connects as is the one being tried.
+  expect(chromeNote({ ...base, chromeConnecting: '2' }, 'held')).toMatch(/^The account-rotator mod is connecting Claude in Chrome as Claude account 2 \(two@example\.com\)/)
+  // A subagent tries again itself: the message once it's connected goes to the main loop.
+  expect(chromeNote(base, 'held', true)).toMatch(/ Wait a minute, then make the browser call again\.$/)
+  expect(chromeNote(onTwo, 'unconnected', true)).toMatch(/Say in your report that the user press Connect above the prompt\. Don't suggest/)
+  expect(chromeNote(onTwo, 'unconnected')).toBe(
+    "Claude in Chrome isn't connected as Claude account 1 (one@example.com), the account the user's Chrome extension is signed in to, and the account-rotator mod couldn't connect it just now. " +
+      "Ask the user to press Connect above the prompt. You'll get a message once it's connected. Don't suggest /login: it doesn't fix this.",
+  )
   expect(chromeNote(onTwo, 'no-browser')).toMatch(/^No Chrome extension answers as Claude account 1 \(one@example\.com\), the account picked for it in the Claude accounts panel: .* If it is another account, they press Use for Chrome or Try to connect next to it .* If it matches, they restart Chrome and press Connect above the prompt\./)
   const blocked = { ...onTwo, isSwitchBlocked: true }
   expect(chromeNote(blocked, 'blocked')).toMatch(
@@ -485,5 +544,89 @@ test('the notes about Claude in Chrome say what the mod does now and what to tel
   // Connected as the extension's account in a session that can't move: no Connect to press, Chrome to open.
   expect(chromeNote({ ...blocked, chrome: { as: '1', isPaired: false } }, 'no-browser')).toMatch(/If it matches, they restart Chrome, then you try again\./)
   expect(chromeNote({ ...onTwo, chromeAccountId: undefined }, 'unset')).toMatch(/doesn't know which one that is\. Ask the user to press Use for Chrome or Try to connect next to it under Chrome in the Claude accounts panel/)
-  for (const kind of ['held', 'connecting', 'no-browser', 'blocked', 'unset'] as const) expect(chromeNote(onTwo, kind)).not.toMatch(/Run \/login|run \/login/)
+  for (const kind of ['held', 'connecting', 'no-browser', 'blocked', 'unset', 'unconnected', 'signed-out', 'unready'] as const) expect(chromeNote(onTwo, kind)).not.toMatch(/Run \/login|run \/login/)
+})
+
+test('Claude in Chrome is on the account picked for the extension only where its connection was made as it, or the first one will be', () => {
+  const base = { ...view({ '1': [10, 10], '2': [10, 10] }), chromeAccountId: '2', activeId: '1' }
+  // None picked, or no Claude in Chrome: nothing to hold to.
+  expect(isChromeOnPick({ ...base, chromeAccountId: undefined }, true)).toBe(true)
+  expect(isChromeOnPick({ ...base, hasChrome: false }, true)).toBe(true)
+  // Connected: as the account picked, or not.
+  expect(isChromeOnPick({ ...base, chrome: { as: '2', isPaired: true } }, true)).toBe(true)
+  expect(isChromeOnPick({ ...base, chrome: { as: '2', isPaired: false, hasFailed: true } }, true)).toBe(true)
+  expect(isChromeOnPick({ ...base, chrome: { as: '1', isPaired: true } }, true)).toBe(false)
+  // A connection reconnected, or made over a move, is no one's until Connect asks.
+  expect(isChromeOnPick({ ...base, activeId: '2', chrome: { isPaired: false } }, true)).toBe(false)
+  // Not connected yet: the first call connects as the account the session is on, once a move has landed.
+  expect(isChromeOnPick({ ...base, activeId: '2' }, true)).toBe(true)
+  expect(isChromeOnPick({ ...base, activeId: '2' }, false)).toBe(false)
+  expect(isChromeOnPick(base, true)).toBe(false)
+})
+
+test('Claude Code takes the account question\'s variable as on as it reads its own switches: 1, true, yes or on, in any case', () => {
+  for (const on of ['1', 'true', 'TRUE', ' yes ', 'on']) expect(isEnvOn(on)).toBe(true)
+  for (const off of [undefined, '', '0', 'false', 'off', 'no', '2']) expect(isEnvOn(off)).toBe(false)
+})
+
+test('Claude Code asks before a conversation goes on as another account from 2.1.339 on; a version that can\'t be read is taken not to', () => {
+  expect(asksAccount('2.1.338')).toBe(false)
+  expect(asksAccount('2.1.339')).toBe(true)
+  expect(asksAccount('2.1.346-dev.20261214.t101500.sha1a2b3c4')).toBe(true)
+  expect(asksAccount('2.2.0')).toBe(true)
+  expect(asksAccount('3.0.1')).toBe(true)
+  expect(asksAccount('2.0.999')).toBe(false)
+  expect(asksAccount(undefined)).toBe(false)
+  expect(asksAccount('unknown')).toBe(false)
+})
+
+test('the line above the prompt says in one short sentence that the rotation needs the variable, or the restart left, and links the README\'s section on why', () => {
+  const base: View = { ...view({ '1': [20, 30], '2': [10, 20] }), sessionId: 'abc' }
+  const see = ' See https://github.com/ivokund/claude-account-rotator#claude-codes-account-question'
+  const mayAsk = (fix: 'add' | 'restart' | 'none'): View => ({ ...base, accountDialog: { fix, settingsFile: '~/.claude/settings.json' } })
+  expect(dialogText(mayAsk('add'))).toBe(`Account rotator can't switch accounts automatically until CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 is set.${see}`)
+  expect(dialogText(mayAsk('add'), false)).toBe("Account rotator can't switch accounts automatically until CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 is set.")
+  expect(dialogText(mayAsk('restart'))).toBe(`Account rotator can't switch accounts automatically in this window until it restarts (quit, then claude --resume abc).${see}`)
+  const asked = (fix: 'add' | 'restart' | 'none'): View => ({ ...base, accountDialog: { fix, settingsFile: '~/.claude/settings.json', isAsked: true } })
+  expect(dialogText(asked('add'))).toBe(`Account rotator won't switch this window: Claude Code asks first, until CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 is set.${see}`)
+  expect(dialogText(asked('none'))).toBe(`Account rotator won't switch this window: Claude Code asks before it goes on as another account.${see}`)
+  // The pane's box says the problem in a sentence.
+  expect(dialogProblem(mayAsk('add'))).toBe("Since 2.1.339, Claude Code asks before a conversation goes on as another account, and sends nothing until you answer, so the rotation can't switch accounts automatically.")
+  expect(dialogProblem(asked('add'))).toBe('Claude Code asked before this conversation went on as another account, so the rotation leaves this window where it is.')
+  expect(dialogProblem(asked('none'))).toBe(
+    'Claude Code asked before this conversation went on as another account, though CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG was set as it started, so the rotation leaves this window where it is.',
+  )
+})
+
+test('a window Claude Code asked about moves nowhere by itself: Chrome connects only on its own account, and says why; one it may ask about still moves', () => {
+  const asks: View = { ...view({ '1': [20, 30], '2': [10, 20] }), sessionId: 'abc', chromeAccountId: '2', accountDialog: { fix: 'add', settingsFile: '~/.claude/settings.json', isAsked: true } }
+  expect(canMove(view({ '1': [20, 30] }))).toBe(true)
+  expect(canMove({ ...asks, accountDialog: { fix: 'add', settingsFile: '~/.claude/settings.json' } })).toBe(true)
+  expect(canMove(asks)).toBe(false)
+  expect(canConnectChrome(asks)).toBe(false)
+  expect(canConnectChrome({ ...asks, activeId: '2' })).toBe(true)
+  expect(unconnectableKind(asks)).toBe('asks')
+  expect(unconnectableKind({ ...asks, isSwitchBlocked: true })).toBe('blocked')
+  expect(chromeNote(asks, 'asks')).toMatch(/Tell the user: To let the rotation switch this window, add .* then run: claude --resume abc\. That brings this conversation back with Chrome connected\. Don't suggest \/login: it doesn't fix this\.$/)
+  expect(stuckText({ ...asks, readings: { ...asks.readings, '1': { fiveHour: { pct: 100, resetsAt: LATER }, at: NOW } } }, NOW)).toBe(
+    'Account rotator: account 1 is out of usage, and Claude Code asks before this conversation goes on as another. Use now next to account 2 and send a message, then pick "Copy to … and continue".',
+  )
+})
+
+test('once Claude Code sent nothing, the person is told the window went back, or what to pick at their next message', () => {
+  const asked: View = { ...view({ '1': [20, 30], '2': [10, 20] }), activeId: '2', accountDialog: { fix: 'add', settingsFile: '~/.claude/settings.json', isAsked: true } }
+  expect(refusedText(asked, { id: '1', slot: '' })).toBe(
+    'Account rotator: Claude Code sent nothing as account 2, as it asks first, so this window is back on account 1 and Claude carries on in about 30 seconds. The rotation won\'t switch it again.',
+  )
+  expect(refusedText(asked, { id: '1', slot: '' }, false)).toBe('Account rotator: Claude Code sent nothing as account 2, as it asks first, so this window is back on account 1. The rotation won\'t switch it again.')
+  expect(refusedText(asked, undefined)).toBe(
+    'Account rotator: Claude Code sent nothing as account 2, as it asks first. At your next message, "Copy to … and continue" goes on as account 2. Exit Claude Code, its first answer, and Esc close the window.',
+  )
+})
+
+test('a turn Claude Code sent nothing for, as it asks before the conversation goes on as the account in use, is told from other failures', () => {
+  expect(isOwnerRefusal('invalid_request', 'This session belongs to another account, so nothing was sent. Send a message to choose which account to use.')).toBe(true)
+  expect(isOwnerRefusal('invalid_request', 'Your prompt is too long')).toBe(false)
+  expect(isOwnerRefusal('rate_limit', 'This session belongs to another account')).toBe(false)
+  expect(isOwnerRefusal('invalid_request', undefined)).toBe(false)
 })

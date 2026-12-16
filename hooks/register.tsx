@@ -11,37 +11,51 @@ import type {
   Timer,
 } from 'claude-code'
 
-import type { Account, FooterStyle, Health, Holder, Reading, RotateTo, StartOn, View } from '../types'
+import type { Account, FooterStyle, Health, Holder, LeaveAt, Reading, RotateTo, StartOn, View } from '../types'
 import {
   CHROME_SERVER,
   CHROME_TOOL,
+  CONTINUE,
+  CONTINUE_OWNER,
   EMPTY_VIEW,
-  LEAVE_FIVE_HOUR,
-  LEAVE_SEVEN_DAY,
   accountsDir,
   blockedText,
-  browsersFrom,
+  browsersIn,
+  asksAccount,
   canConnectChrome,
+  canMove,
   chromeNote,
   credentialFrom,
   credentialsFile,
+  dialogText,
   fingerprint,
   footerStyleFrom,
   freeId,
   healthOf,
   identityFromProfile,
   identityFromStatus,
+  isChromeOnPick,
+  isChromeSignedOut,
+  isAtLimit,
+  isEnvOn,
   isLoginOf,
+  isOwnPrompt,
+  isOwnerRefusal,
   isPolicyRefusal,
   isUnansweredCall,
   isSpent,
   keychainItem,
   keychainUser,
   label,
+  leaveAtFrom,
   modelWindow,
   newestReading,
+  pickMove,
   pickStart,
   pickTarget,
+  pickedDialogText,
+  refusedText,
+  roomOf,
   rotateToFrom,
   readingFromLimits,
   readingFromUsage,
@@ -56,6 +70,7 @@ import {
   spentReading,
   startWhy,
   stuckText,
+  unconnectableKind,
   usageReadAt,
   viewScope,
   windowPct,
@@ -98,14 +113,15 @@ const USAGE_PAUSE_MAX_MS = 60 * 60_000
 const REFRESH_GUARD_MS = 8 * 60_000
 /** How long the mod waits on Claude in Chrome to list its browsers, connecting first, before going on without. */
 const CHROME_WAIT_MS = 15_000
+/** How long a browser call waits for the window's opening to start its own Connect, or choose not to, before going on without. */
+const OPEN_WAIT_MS = 30_000
 /** A file only macOS has: there Claude Code keeps logins in the keychain, elsewhere (Linux) in a file each. */
 const MACOS_MARKER = '/System/Library/CoreServices/SystemVersion.plist'
 const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage'
 const PROFILE_URL = 'https://api.anthropic.com/api/oauth/profile'
-const CONTINUE =
-  'Claude Code switched to another of your Claude accounts because the previous one hit its usage limit or lost its sign-in. Continue where you left off.'
 
-const viewAtom = atom({ plugin: 'account-rotator', key: 'view' } as const, EMPTY_VIEW)
+/** A plain reference, not an atom: after Claude Code empties the state it reads as never written, and the view before is used (see lastView). */
+const VIEW = { plugin: 'account-rotator', key: 'view' } as const
 /** Whether a pending switch's in-use mark is drawn this beat: only the footer reads it, and only while a switch is pending. */
 const blinkAtom = atom({ plugin: 'account-rotator', key: 'blink' } as const, true)
 
@@ -116,11 +132,6 @@ const blinkAtom = atom({ plugin: 'account-rotator', key: 'blink' } as const, tru
  * below 144 columns. Kept in step with closes by the person and with reloads.
  */
 let isPaneShown = false
-/** The view as a /clear found it, put back in the session that follows: the process, its timers and its sign-in go on. */
-let cleared: View | undefined
-/** From a /clear's end until its view is put back: no switch is made, and the timers wait. */
-let isClearing = false
-let resuming: Promise<void> | undefined
 /** The `claude auth login` child of the sign-in under way, so Cancel can end it. */
 let running: HookStream<ProcessSpawnChunk, ProcessSpawnResult> | undefined
 /** The login this session is signing in; a stored 'logging-in' from a session that died is checked again. */
@@ -147,19 +158,42 @@ let lastRequestAt: number | undefined
 let checks = 0
 /** Connect is under way: the rotation waits for it, and browser calls are held back. */
 let isConnectingChrome = false
+/** The account the session was on before its last switch: where a switch Claude Code sends nothing for goes back to. */
+let lastLeft: string | undefined
+/** The last switch was the person's (Use now), not the rotation's: a turn Claude Code sends nothing for after it doesn't move the window back, once the switch has landed too. */
+let isLastPicked = false
+/** When the session went back there, as Claude Code sent nothing after a switch the mod made: a refusal of a request made before that lands only waits. */
+let backAt: number | undefined
 
 // ---------------------------------------------------------------- state
-// The view is this session's; the store is one JSON file every session of the
+// The view is this window's; the store is one JSON file every session of the
 // mod shares: the list of logins, each login's last reading and health under a
 // key of its own, so sessions writing different logins never collide, the
 // footer's look, and which login the rotation moves to.
 
+/**
+ * The view as this code last wrote it, or first read it after a hot reload.
+ * Claude Code empties every plugin's state when /clear, /resume or /branch
+ * starts the window's session afresh, and no session.start follows: the
+ * window goes on, on the same account, with the mod's timers, so the view
+ * goes on from here until it is written again.
+ */
+let lastView: View | undefined
 /** The view survives a hot reload as the code before wrote it: what this code added starts as in a new session. */
-const current = (v: View): View => ({ ...EMPTY_VIEW, ...v })
-const getView = async ($: Host): Promise<View> => current(await read($, viewAtom))
-const setView = ($: Host, fn: (v: View) => View): Promise<View> => update($, viewAtom, v => fn(current(v)))
+const current = (v: View | undefined): View => ({ ...EMPTY_VIEW, ...(v ?? lastView) })
+async function getView($: Host): Promise<View> {
+  const v = await read($, VIEW)
+  lastView ??= v
+  return current(v)
+}
+const setView = ($: Host, fn: (v: View) => View): Promise<View> => update($, VIEW, v => (lastView = fn(current(v))))
 /** Something the person should know that nothing on screen says: a toast, on screen for a while. */
 const tell = ($: Host, text: string) => $.ui.toast(text, { timeoutMs: 8000 })
+/** One that matters to a session left to work alone: a notification too, where `isNotified`. */
+async function say($: Host, text: string, isNotified: boolean): Promise<void> {
+  $.ui.toast(text, { timeoutMs: 15_000 })
+  if (isNotified) await $.ui.notify(text, { title: TITLE })
+}
 const debug = ($: Host, text: string) => $.ui.log(`account-rotator: ${text}`, { to: 'debug' })
 
 function isAccount(value: unknown): value is Account {
@@ -244,6 +278,7 @@ async function mergeStore($: Host): Promise<void> {
   const footer = footerStyleFrom(await $.store.get('footer'))
   const rotateTo = rotateToFrom(await $.store.get('rotate-to'))
   const startOn = startOnFrom(await $.store.get('start-on'))
+  const leaveAt = leaveAtFrom(await $.store.get('leave-at'))
   const chrome = await $.store.get('chrome-account')
   const chromeAccountId = typeof chrome === 'string' && accounts.some(a => a.id === chrome) ? chrome : undefined
   const seen = await $.store.get('chrome-accounts')
@@ -263,7 +298,7 @@ async function mergeStore($: Host): Promise<void> {
       const holder = holders[a.id] ?? v.holders[a.id]
       if (holder !== undefined) nextHolders[a.id] = holder
     }
-    return { ...v, accounts, readings: nextReadings, health: nextHealth, holders: nextHolders, footer, rotateTo, startOn, chromeAccountId, chromeAccountIds, usagePausedUntil }
+    return { ...v, accounts, readings: nextReadings, health: nextHealth, holders: nextHolders, footer, rotateTo, startOn, leaveAt, chromeAccountId, chromeAccountIds, usagePausedUntil }
   })
 }
 
@@ -284,6 +319,14 @@ async function setRotateTo($: Host, rotateTo: RotateTo): Promise<void> {
 async function setStartOn($: Host, startOn: StartOn): Promise<void> {
   await $.store.set('start-on', startOn)
   await setView($, v => ({ ...v, startOn }))
+}
+
+/** Changes when the rotation leaves a login, for every session; this one moves on at once where the account in use is past the new mark. */
+async function setLeaveAt($: Host, change: Partial<LeaveAt>): Promise<void> {
+  const leaveAt = { ...(await getView($)).leaveAt, ...change }
+  await $.store.set('leave-at', leaveAt)
+  await setView($, v => ({ ...v, leaveAt }))
+  await maybeRotate($)
 }
 
 /**
@@ -442,64 +485,25 @@ class SwitchHeld extends Error {}
 /** Whether a switch failed because Claude Code won't let this session switch, however it said so. */
 const isRefusal = (error: unknown): boolean => error instanceof SwitchHeld || isPolicyRefusal(error)
 
-/** Points this session's requests, and every child it starts after, at a slot's login. */
-async function useSlot($: Host, slot: string): Promise<void> {
-  const set = slot === '' ? await $.env.set('CLAUDE_SECURESTORAGE_CONFIG_DIR', undefined) : await $.env.set('CLAUDE_SECURESTORAGE_CONFIG_DIR', slot)
-  if (set.deny !== undefined) throw new SwitchHeld(set.deny)
-}
-
+/** The slot this session's requests use now, as its environment says. */
 const slotInUse = async ($: Host): Promise<string> => slotFromEnv(await $.env.get('CLAUDE_SECURESTORAGE_CONFIG_DIR'), await configDir($))
 
-let lastStep: Promise<unknown> = Promise.resolve()
+/** The mod's settings of the slot, one at a time in the order made: none overtakes another on its way. */
+let slotQueue: Promise<unknown> = Promise.resolve()
 
-// See README.md, "How it works": the account in use.
-function inStep<T>(step: () => Promise<T>): Promise<T> {
-  const run = lastStep.then(step, step)
-  lastStep = run.catch(() => undefined)
-  return run
-}
-
-const MOVES_KEPT = 50
-
-const MOVES_KEPT_MS = 30 * 24 * 60 * 60_000
-const MOVES_PREFIX = 'moves:'
-
-async function noteMove($: Host, move: { cause: string; from?: string; to: string; slot: string }): Promise<void> {
-  const key = `${MOVES_PREFIX}${(await getView($)).sessionId ?? 'unnamed'}`
-  const kept = await $.store.get(key)
-  await $.store.set(key, [...(Array.isArray(kept) ? kept : []), { at: await $.clock.now(), ...move }].slice(-MOVES_KEPT))
-}
-
-async function dropOldMoves($: Host): Promise<void> {
-  const now = await $.clock.now()
-  for (const key of await $.store.keys()) {
-    if (!key.startsWith(MOVES_PREFIX)) continue
-    const kept = await $.store.get(key)
-    const last: unknown = Array.isArray(kept) ? kept.at(-1) : undefined
-    const at = typeof last === 'object' && last !== null && typeof (last as { at?: unknown }).at === 'number' ? (last as { at: number }).at : 0
-    if (now - at > MOVES_KEPT_MS) await $.store.delete(key)
-  }
-}
-
-async function accountOnSlot($: Host, slot: string): Promise<Account> {
-  const accounts = await loadAccounts($)
-  const listed = accounts.find(a => a.slot === slot)
-  if (listed !== undefined) return listed
-  const adopted = { id: freeId(accounts), slot }
-  await saveAccounts($, [...accounts, adopted])
-  return adopted
-}
-
-async function showSlotInUse($: Host, cause: string): Promise<{ account: Account; slot: string }> {
-  for (;;) {
-    const slot = await slotInUse($)
-    const account = await accountOnSlot($, slot)
-    const before = await getView($)
-    await setView($, v => ({ ...v, accounts: v.accounts.some(a => a.id === account.id) ? v.accounts : [...v.accounts, account], activeId: account.id }))
-    if ((await slotInUse($)) !== slot) continue
-    await noteMove($, { cause, ...(before.activeId === account.id ? {} : { from: before.activeId }), to: account.id, slot })
-    return { account, slot }
-  }
+/**
+ * Points this session's requests, and every child it starts after, at a
+ * slot's login. With no slot, sets the one in use as its turn comes, which
+ * changes nothing: never one read before a switch made meanwhile.
+ */
+async function useSlot($: Host, slot?: string): Promise<void> {
+  const setting = slotQueue.then(async () => {
+    const to = slot ?? (await slotInUse($))
+    return to === '' ? $.env.set('CLAUDE_SECURESTORAGE_CONFIG_DIR', undefined) : $.env.set('CLAUDE_SECURESTORAGE_CONFIG_DIR', to)
+  })
+  slotQueue = setting.catch(() => undefined)
+  const set = await setting
+  if (set.deny !== undefined) throw new SwitchHeld(set.deny)
 }
 
 /**
@@ -521,13 +525,111 @@ async function blocked($: Host): Promise<boolean> {
  * Sets the slot already in use, which changes nothing: the policy that refuses
  * a switch refuses this too, so a session that cannot switch says so at its start.
  */
-async function checkSwitching($: Host, slot: string): Promise<void> {
+async function checkSwitching($: Host): Promise<void> {
   try {
-    await useSlot($, slot)
+    await useSlot($)
   } catch (error) {
     if (isRefusal(error)) await blocked($)
     else await debug($, `switch check failed: ${String(error)}`)
   }
+}
+
+// ---------------------------------------------------------------- Claude Code's account question
+// From 2.1.339 on, Claude Code can ask the person before a conversation goes
+// on as another account than the one it started on, unless
+// CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG was on as it started. Its rollout turns
+// that on account by account, so the rotation still tries where the variable
+// isn't on, and says so; a window where Claude Code asks goes back, and the
+// mod moves it nowhere by itself from then on.
+
+type DialogFix = NonNullable<View['accountDialog']>['fix']
+
+/** What lets this window switch freely, as the settings and its environment stand now; and the settings file the variable goes in. */
+async function dialogFixOf($: Host, view: View): Promise<{ fix: DialogFix; settingsFile: string }> {
+  const dir = await configDir($)
+  const settingsFile = dir === undefined ? '~/.claude/settings.json' : `${dir}/settings.json`
+  if (view.isDialogOff === true) return { fix: 'none', settingsFile }
+  const env = await $.settings.read({ key: 'env' }).catch(() => undefined)
+  const set = typeof env === 'object' && env !== null ? (env as Record<string, unknown>).CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG : undefined
+  const isOn = isEnvOn(typeof set === 'string' ? set : undefined) || isEnvOn(await $.env.get('CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'))
+  return { fix: isOn ? 'restart' : 'add', settingsFile }
+}
+
+/**
+ * Whether Claude Code can ask before this window's conversation goes on as
+ * another account: from 2.1.339 on, with the variable not on as the window
+ * started, which a reload keeps. Says so as a toast; the line above the
+ * prompt, the footer and the pane say so while it lasts. Only where a person
+ * is at the session: `claude -p` has nobody to ask, and a turn it sends
+ * nothing for tells. A version that can't be read is taken not to ask.
+ */
+async function checkDialog($: Host, isInteractive: boolean, isOpening: boolean): Promise<void> {
+  if (isOpening || (await getView($)).isDialogOff === undefined) {
+    const isDialogOff = isEnvOn(await $.env.get('CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'))
+    await setView($, v => ({ ...v, isDialogOff }))
+  }
+  const view = await getView($)
+  if (!isInteractive || view.isDialogOff === true) return
+  const version = await $.session.version().then(
+    v => v.base ?? v.version,
+    () => undefined,
+  )
+  if (!asksAccount(version)) return
+  const fix = await dialogFixOf($, view)
+  const after = await setView($, v => ({ ...v, accountDialog: { ...v.accountDialog, ...fix } }))
+  void debug($, `Claude Code ${version} can ask before this conversation goes on as another account (${fix.fix})`)
+  $.ui.toast(dialogText(after), { timeoutMs: 15_000 })
+}
+
+/** The variable added to the settings since: the line above the prompt says a restart is all that's left. */
+async function refreshDialog($: Host): Promise<void> {
+  const view = await getView($)
+  if (view.accountDialog === undefined || view.accountDialog.fix === 'none') return
+  const fix = await dialogFixOf($, view)
+  if (fix.fix !== view.accountDialog.fix || fix.settingsFile !== view.accountDialog.settingsFile) {
+    await setView($, v => (v.accountDialog === undefined ? v : { ...v, accountDialog: { ...v.accountDialog, ...fix } }))
+  }
+}
+
+/**
+ * Claude Code sent nothing: it asks the person before this conversation goes
+ * on as the account in use. The mod moves the window nowhere by itself from
+ * now on. A move it made goes back to the account before, and Claude carries
+ * on once that lands; one the person made is theirs to finish in Claude
+ * Code's question, at their next message.
+ */
+async function onOwnerRefusal($: Host): Promise<void> {
+  await takeUpSession($)
+  const now = await $.clock.now()
+  // Refused again on the way back, as a request made before that move lands is: Claude carries on once it has.
+  if (backAt !== undefined && now - backAt < SETTLE_MS) {
+    carryOnAfter($, backAt + SETTLE_MS - now, CONTINUE_OWNER)
+    return
+  }
+  const view = await getView($)
+  const wasAsked = view.accountDialog?.isAsked === true
+  const fix = await dialogFixOf($, view)
+  const after = await setView($, v => ({ ...v, accountDialog: { ...v.accountDialog, ...fix, isAsked: true } }))
+  void debug($, `Claude Code sent nothing as account ${after.activeId}: it asks before this conversation goes on as another account`)
+  const { pending } = view
+  if (isLastPicked) {
+    // Told as they moved it, where Claude Code was known to ask.
+    if (view.accountDialog === undefined) tell($, refusedText(after, undefined))
+    return
+  }
+  // The account the session's requests went out as before the switch Claude Code refuses.
+  const backId = pending !== undefined && pending.from !== pending.id ? pending.from : lastLeft
+  const back = after.accounts.find(a => a.id === backId && a.id !== after.activeId)
+  if (back === undefined || !(await switchTo($, back, 'Claude Code sent nothing as the account switched to', { isQuiet: true }))) {
+    await say($, refusedText(after, undefined), !wasAsked)
+    return
+  }
+  backAt = await $.clock.now()
+  // Claude carries on where that account has room left, as the rotation leaves one with a little; one with none says so as the rotation would, and waits for the person.
+  const canGoOn = after.health[back.id]?.kind !== 'login-needed' && (roomOf(after.readings[back.id], now, after.leaveAt, viewScope(after)) ?? 100) > 0
+  await say($, refusedText(after, back, canGoOn), !wasAsked)
+  if (canGoOn) carryOnAfter($, SETTLE_MS, CONTINUE_OWNER)
+  else await maybeRotate($)
 }
 
 // ---------------------------------------------------------------- checks and switching
@@ -680,8 +782,9 @@ function whyLeave(view: View, now: number): string {
   const week = windowPct(r?.sevenDay, now) ?? 0
   const scope = viewScope(view)
   const model = windowPct(modelWindow(r, scope), now) ?? 0
+  const weekMark = 100 - view.leaveAt.week
   const [window, used] =
-    five >= LEAVE_FIVE_HOUR ? ['5-hour window', five] : week < LEAVE_SEVEN_DAY && model >= LEAVE_SEVEN_DAY ? [`${scope} week`, model] : ['week', week]
+    five >= 100 - view.leaveAt.session ? ['5-hour window', five] : week < weekMark && model >= weekMark ? [`${scope} week`, model] : ['week', week]
   return view.footer.fill === 'left'
     ? `account ${view.activeId} has ${Math.round(100 - used)}% of its ${window} left`
     : `account ${view.activeId} has used ${Math.round(used)}% of its ${window}`
@@ -690,7 +793,7 @@ function whyLeave(view: View, now: number): string {
 /**
  * Once the active login is spent or locked out, moves to the one the pane's
  * Rotation setting picks; never while it is off, Claude Code's policy refuses
- * it, or Connect holds the session where it is. Nor over a switch a verdict
+ * it or would ask the person first, or Connect holds the session where it is. Nor over a switch a verdict
  * may still come on, or one the person picked; one an idle session only shows
  * as made is a login like any other, to move on from once it is spent.
  * Refused, it says once how to get a session that can move: a background
@@ -701,7 +804,7 @@ function whyLeave(view: View, now: number): string {
 async function maybeRotate($: Host): Promise<boolean> {
   const now = await $.clock.now()
   const view = await getView($)
-  if (view.isSwitchBlocked) {
+  if (!canMove(view)) {
     const stuck = view.isStuckTold ? undefined : stuckText(view, now)
     if (stuck !== undefined) {
       await setView($, v => ({ ...v, isStuckTold: true }))
@@ -713,10 +816,19 @@ async function maybeRotate($: Host): Promise<boolean> {
   const { pending } = view
   // The person's pick, made or held back by the refresh guard, is not the rotation's to replace.
   const isWaiting = held?.options.isPicked === true || (pending !== undefined && (pending.isPicked === true || isAwaited(pending)))
-  if (isConnectingChrome || view.rotateTo === 'off' || isWaiting || !shouldLeave(view, now)) return false
+  if (isConnectingChrome || view.rotateTo === 'off' || isWaiting || !shouldLeave(view, now) || isKept(view, now)) return false
   // With none to move to, the band above the prompt says when the next login frees up.
-  const target = pickTarget({ ...view, accounts: view.accounts.filter(a => !untaken.has(a.id)) }, now)
+  const target = pickMove({ ...view, accounts: view.accounts.filter(a => !untaken.has(a.id)) }, now)
   return target === undefined ? false : switchTo($, target, whyLeave(view, now))
+}
+
+/** The window stays on the account the person picked past its leave mark, until that account hits its limit or needs a sign-in. */
+function isKept(view: View, now: number): boolean {
+  return (
+    view.keptId === view.activeId &&
+    view.health[view.activeId]?.kind !== 'login-needed' &&
+    !isAtLimit(view.readings[view.activeId], now, viewScope(view))
+  )
 }
 
 /**
@@ -748,8 +860,6 @@ async function refreshingSoon(
  */
 async function switchTo($: Host, target: Account, why: string, options: SwitchOptions = {}): Promise<boolean> {
   const { isQuiet = false, isOpening = false, isPicked = false } = options
-  // Between a /clear's end and its view put back, the view names no account in use: a switch would go by a guess.
-  if (isClearing) return false
   const turning = await refreshingSoon($, await getView($), target, await $.clock.now(), isOpening)
   if (turning !== undefined) {
     if (held === undefined) {
@@ -769,26 +879,20 @@ async function switchTo($: Host, target: Account, why: string, options: SwitchOp
   held?.timer.cancel()
   held = undefined
   await keepChrome($)
-  let now: number | undefined
   try {
-    now = await inStep(() => (isClearing ? Promise.resolve(undefined) : moveTo($, target, why, { isQuiet, isPicked })))
+    await useSlot($, target.slot)
   } catch (error) {
     if (!isRefusal(error)) throw error
     // A press of Use now or Rotate now gets an answer, even once the notice has shown.
     if (!(await blocked($))) tell($, blockedText(await getView($)))
     return false
   }
-  if (now === undefined) return false
-  watchSwitch($, now)
-  return true
-}
-
-async function moveTo($: Host, target: Account, why: string, { isQuiet, isPicked }: { isQuiet: boolean; isPicked: boolean }): Promise<number> {
-  await useSlot($, target.slot)
   const now = await $.clock.now()
   movedAt = now
+  lastLeft = (await getView($)).activeId
+  isLastPicked = isPicked
+  void debug($, `moved to account ${target.id} (${why}), slot ${target.slot || 'Claude Code\'s login'}`)
   await update($, blinkAtom, () => true)
-  const before = await getView($)
   await setView($, v => ({
     ...v,
     activeId: target.id,
@@ -800,10 +904,12 @@ async function moveTo($: Host, target: Account, why: string, { isQuiet, isPicked
       ...(isQuiet ? {} : { why }),
       ...(isPicked ? { isPicked } : {}),
     },
+    // A move of its own ends the person's pick; Connect's quiet visits come back to it.
+    keptId: isQuiet || target.id === v.keptId ? v.keptId : undefined,
     removing: undefined,
   }))
-  await noteMove($, { cause: why, from: before.activeId, to: target.id, slot: target.slot })
-  return now
+  watchSwitch($, now)
+  return true
 }
 
 /**
@@ -980,40 +1086,33 @@ async function dueFor($: Host, pending: Pending): Promise<void> {
  */
 async function giveUpPending($: Host, pending: Pending, from: Account | undefined): Promise<void> {
   if (!isStill(await getView($), pending)) return
-  if (from !== undefined) {
-    untaken.add(pending.id)
-    const back = await inStep(() => moveBack($, pending, from))
-    if (back === 'overtaken') return
-    if (back === 'moved') {
-      tell(
-        $,
-        `The switch to Claude account ${pending.id} did not take: responses still use account ${label(from)}, so it shows in use again. ` +
-          `The rotation leaves account ${pending.id} be in this session; Use now tries it again.`,
-      )
-      return
-    }
-    await setView($, v => (isStill(v, pending) ? { ...v, activeId: from.id, pending: undefined } : v))
-    tell($, `The switch to Claude account ${pending.id} has not shown in responses, and the session could not be pointed back: responses still use account ${label(from)}, so it shows in use.`)
+  if (from === undefined) {
+    await setView($, v => (isStill(v, pending) ? { ...v, pending: undefined } : v))
+    tell($, `The switch to Claude account ${pending.id} has not shown in responses.`)
     return
   }
-  await setView($, v => (isStill(v, pending) ? { ...v, pending: undefined } : v))
-  tell($, `The switch to Claude account ${pending.id} has not shown in responses.`)
-}
-
-async function moveBack($: Host, pending: Pending, from: Account): Promise<'moved' | 'overtaken' | 'failed'> {
-  // Another switch made meanwhile is the one waited on now: its own check says how it went.
-  if (!isStill(await getView($), pending)) return 'overtaken'
+  untaken.add(pending.id)
+  let isBack = true
   try {
     await useSlot($, from.slot)
+    movedAt = await $.clock.now()
+    void debug($, `moved back to account ${from.id}: the switch to account ${pending.id} did not take`)
   } catch (error) {
+    isBack = false
     if (isRefusal(error)) await blocked($)
     else await debug($, `switch back failed: ${String(error)}`)
-    return 'failed'
   }
-  movedAt = await $.clock.now()
-  await setView($, v => ({ ...v, activeId: from.id, pending: undefined }))
-  await noteMove($, { cause: `the switch to account ${pending.id} did not take`, from: pending.id, to: from.id, slot: from.slot })
-  return 'moved'
+  // Another switch made meanwhile is the one waited on now: its own check says how it went.
+  const after = await setView($, v => (isStill(v, pending) ? { ...v, activeId: from.id, pending: undefined } : v))
+  if (after.pending !== undefined || after.activeId !== from.id) return
+  tell(
+    $,
+    isBack
+      ? `The switch to Claude account ${pending.id} did not take: responses still use account ${label(from)}, so it shows in use again. ` +
+          `The rotation leaves account ${pending.id} be in this session; Use now tries it again.`
+      : `The switch to Claude account ${pending.id} has not shown in responses, and the session could not be pointed back: ` +
+          `responses still use account ${label(from)}, so it shows in use.`,
+  )
 }
 
 /** A response's own usage: the active login's, unless a switch is still settling. */
@@ -1029,8 +1128,20 @@ async function onMeasure($: Host, limits: readonly SessionRateLimit[]): Promise<
   await maybeRotate($)
 }
 
-/** A turn that died on a usage limit or a rejected sign-in: switch, then carry on. */
-async function onStopFailure($: Host, error: string): Promise<void> {
+/** Claude's prompt to carry on, waiting for a move to land: a /clear, /resume or /branch before then starts a conversation it isn't for. */
+let carryOn: Timer | undefined
+
+function carryOnAfter($: Host, ms: number, text = CONTINUE): void {
+  carryOn?.cancel()
+  carryOn = $.clock.after(ms, () => {
+    carryOn = undefined
+    void $.prompt.submit({ text })
+  })
+}
+
+/** A turn that died on a usage limit or a rejected sign-in: switch, then carry on. One Claude Code sent nothing for, as it asks first: back. */
+async function onStopFailure($: Host, error: string, message?: string): Promise<void> {
+  if (isOwnerRefusal(error, message)) return onOwnerRefusal($)
   if (error !== 'rate_limit' && error !== 'authentication_failed') return
   const view = await getView($)
   const active = view.accounts.find(a => a.id === view.activeId)
@@ -1042,10 +1153,12 @@ async function onStopFailure($: Host, error: string): Promise<void> {
     const from = view.accounts.find(a => a.id === pending.from)
     if (from !== undefined) await checkAccount($, from, true)
     await checkAccount($, active, true)
-    if (!shouldLeave(await getView($), await $.clock.now())) {
+    const settled = await getView($)
+    // A login the person keeps is left only at its limit: the turn more likely hit the one the session left.
+    if (!shouldLeave(settled, await $.clock.now()) || isKept(settled, await $.clock.now())) {
       if (isConnectingChrome) isCutByVisit = true
       // Once the switch lands, as a turn the switch itself cut short would.
-      else $.clock.after(Math.max(0, pending.since + SETTLE_MS - (await $.clock.now())), () => void $.prompt.submit({ text: CONTINUE }))
+      else carryOnAfter($, Math.max(0, pending.since + SETTLE_MS - (await $.clock.now())))
       return
     }
   } else if (error === 'authentication_failed') {
@@ -1055,14 +1168,14 @@ async function onStopFailure($: Host, error: string): Promise<void> {
     await checkAccount($, active, true)
     const now = await $.clock.now()
     const after = await getView($)
-    if (!shouldLeave(after, now)) {
-      // The limit was hit before the usage call shows it: count the window that limits the login as full.
+    if (!isAtLimit(after.readings[active.id], now, viewScope(after))) {
+      // The limit was hit before the usage call shows it: count the window the turn more likely ran out of as full.
       await saveReading($, active.id, spentReading(after.readings[active.id], now, viewScope(after)))
     }
   }
   await setView($, v => ({ ...v, pending: undefined }))
   if (await maybeRotate($)) {
-    $.clock.after(SETTLE_MS, () => void $.prompt.submit({ text: CONTINUE }))
+    carryOnAfter($, SETTLE_MS)
   } else if (isConnectingChrome) isCutByVisit = true
 }
 
@@ -1071,8 +1184,10 @@ async function onStopFailure($: Host, error: string): Promise<void> {
 // it is signed in to. Claude in Chrome connects at its first call, as the login
 // the session's requests use then, and keeps that until it reconnects. So
 // Connect moves the session to the extension's account and connects there: as
-// the session opens, while it can still move, and when a browser call finds no
-// browser. The connection stays as the rotation moves the session on.
+// the session opens, while it can still move, when a browser call finds no
+// browser, and before any browser call over a connection not known to be made
+// there: a Chrome answering as another account is another Chrome profile, not
+// the one picked. The connection stays as the rotation moves the session on.
 
 type ChromeAnswer = 'paired' | 'unpaired' | 'failed' | 'absent'
 
@@ -1084,6 +1199,21 @@ let hasChromeMissed = false
 let isAskingChrome = false
 /** A turn hit a usage limit while Connect held the session on the extension's account: it carries on once the session is back. */
 let isCutByVisit = false
+/** A browser call this turn had Connect run: another waits for the person, so a Connect that can't connect it doesn't swing the session back and forth. */
+let hasChromeTried = false
+/** Whether a person is at the session: only then can a held browser call carry on, at their next message or the mod's. */
+let isInteractiveSession = false
+/** Settles once the window's opening has started its own Connect, or chosen not to: a browser call waits for that, not starting a second. */
+let opened: Promise<void> = Promise.resolve()
+/** A browser call has had Connect set to run, once its hook is done: calls meanwhile wait for it, as for one under way. */
+let isChromeScheduled = false
+/** The browser calls held back, by tool_use_id: one comes back as a refusal, which says nothing of a browser. */
+const heldCalls = new Set<string>()
+
+/** Whether the last switch has landed: Claude Code reads the sign-in again SETTLE_MS on, so a connection made now is made as the login switched to. */
+async function isSettled($: Host): Promise<boolean> {
+  return movedAt === undefined || (await $.clock.now()) - movedAt >= SETTLE_MS
+}
 
 /**
  * Asks Claude in Chrome which browsers answer, connecting it if this session
@@ -1104,7 +1234,7 @@ async function askChrome($: Host): Promise<ChromeAnswer> {
     isAskingChrome = false
   }
   if (answer === undefined || answer.isError) return 'failed'
-  const browsers = browsersFrom(answer.content.map(block => block.text ?? '').join(''))
+  const browsers = browsersIn(answer.content)
   return browsers === undefined ? 'failed' : browsers > 0 ? 'paired' : 'unpaired'
 }
 
@@ -1173,7 +1303,7 @@ function shouldConnectAtOpen(view: View, now: number): boolean {
   return (
     health !== 'login-needed' &&
     health !== 'logging-in' &&
-    !isSpent(view.readings[target.id], now, viewScope(view)) &&
+    !isSpent(view.readings[target.id], now, view.leaveAt, viewScope(view)) &&
     (answered.length === 0 || answered.includes(target.id))
   )
 }
@@ -1188,10 +1318,11 @@ function shouldConnectAtOpen(view: View, now: number): boolean {
  * the pane says how it went. Answers what the browsers did, where it asked them.
  */
 function connectChrome($: Host, isQuiet = false, tryId?: string, start?: Account): Promise<ChromeAnswer | undefined> {
+  isChromeScheduled = false
   if (isConnectingChrome) return Promise.resolve(undefined)
   isConnectingChrome = true
   return (async () => {
-    let done: { target: Account; answer: ChromeAnswer; isVisit: boolean } | undefined
+    let done: { target: Account; answer?: ChromeAnswer; isVisit: boolean } | undefined
     try {
       done = await connectingChrome($, isQuiet, tryId, start)
     } finally {
@@ -1207,7 +1338,7 @@ function connectChrome($: Host, isQuiet = false, tryId?: string, start?: Account
     isCutByVisit = false
     if (text !== undefined) {
       // Once the move back lands: until then the turn's requests may go out as the extension's account.
-      if (isMoved) $.clock.after(SETTLE_MS, () => void $.prompt.submit({ text }))
+      if (isMoved) carryOnAfter($, SETTLE_MS, text)
       else void $.prompt.submit({ text })
     }
     return done?.answer
@@ -1233,18 +1364,26 @@ async function connectingChrome(
   isQuiet: boolean,
   tryId: string | undefined,
   start?: Account,
-): Promise<{ target: Account; answer: ChromeAnswer; isVisit: boolean } | undefined> {
+): Promise<{ target: Account; answer?: ChromeAnswer; isVisit: boolean } | undefined> {
   const view = await getView($)
   const target = view.accounts.find(a => a.id === (tryId ?? view.chromeAccountId))
   const from = view.accounts.find(a => a.id === view.activeId)
   if (target === undefined || from === undefined || !canConnectChrome({ ...view, chromeAccountId: target.id })) return undefined
+  // Quiet as the window opens, but for a browser call held for it: the person learns why no message comes.
+  const isTold = () => !isQuiet || isChromeAwaited
+  // A visit to an account with no sign-in would find no Claude in Chrome there, and a request sent meanwhile would fail.
+  const health = view.health[target.id]?.kind
+  if (health === 'login-needed' || health === 'logging-in') {
+    if (isTold()) tell($, `Claude in Chrome can't connect as Claude account ${label(target)} until it is signed in: press Sign in above the prompt.`)
+    return undefined
+  }
   // Tried for the extension: the account picked before stays its own until a browser answers as this one.
   const isTrial = target.id !== view.chromeAccountId
   // The session sits on the person's pick, which no request has confirmed yet: a visit goes back to it as theirs.
   const isPick = view.pending?.isPicked === true && view.pending.id === from.id
   const turning = await refreshingSoon($, view, target, await $.clock.now())
   if (turning !== undefined) {
-    if (!isQuiet) tell($, `Chrome can connect as account ${target.id} once account ${turning.account.id}'s token has refreshed: try again in a few minutes.`)
+    if (isTold()) tell($, `Chrome can connect as account ${target.id} once account ${turning.account.id}'s token has refreshed: try again in a few minutes.`)
     return undefined
   }
   await setView($, v => ({ ...v, chromeConnecting: target.id }))
@@ -1254,18 +1393,32 @@ async function connectingChrome(
   if (wait > 0) await $.clock.sleep(wait)
   // A connection made before, as whichever login the session was on then, is made again as this one.
   const before = await getView($)
-  if (before.chrome !== undefined || before.hasChrome === true) {
-    try {
-      await $.command.run({ command: 'mcp', args: `reconnect ${CHROME_SERVER}` })
-    } catch (error) {
-      await debug($, `/mcp reconnect ${CHROME_SERVER} failed: ${String(error)}`)
-    }
+  const isConnected = before.chrome !== undefined || before.hasChrome === true
+  // Whatever comes of it, the connection before may be gone: no account is claimed for it until a browser answers.
+  if (isConnected) await setView($, v => ({ ...v, chrome: { isPaired: false, ...(v.chrome?.hasFailed ? { hasFailed: true } : {}) } }))
+  // Claude Code runs no plugin's command after a Stop until the person sends a message: unrun, an ask would hear the connection before.
+  const ran =
+    !isConnected ||
+    (await $.command.run({ command: 'mcp', args: `reconnect ${CHROME_SERVER}` }).then(
+      () => true,
+      async error => {
+        await debug($, `/mcp reconnect ${CHROME_SERVER} didn't run: ${String(error)}`)
+        return false
+      },
+    ))
+  const asked = ran ? await askChrome($) : undefined
+  // Reconnected, a server with no tools lost them with its connection: that failed, Claude in Chrome isn't absent.
+  const answer = asked === 'absent' && isConnected ? 'failed' : asked
+  if (answer !== undefined) {
+    if (isTrial && answer === 'paired') await setChromeAccount($, target.id)
+    await noteChrome($, target, answer)
+    // Whether a browser answers as the extension's account: a trial that found none didn't ask there.
+    if (!isTrial || answer === 'paired') hasChromeMissed = answer === 'unpaired'
+    // Not known to be connected at all: the band offers Connect.
+    if (answer === 'failed') await setView($, v => ({ ...v, chrome: { isPaired: false, hasFailed: true } }))
+    // A browser call waits on it: the band says why no message comes.
+    else if (answer === 'unpaired' && isChromeAwaited) await setView($, v => ({ ...v, chrome: { ...(v.chrome ?? { isPaired: false }), hasFailed: true } }))
   }
-  const answer = await askChrome($)
-  if (isTrial && answer === 'paired') await setChromeAccount($, target.id)
-  await noteChrome($, target, answer)
-  // Whether a browser answers as the extension's account: a trial that found none didn't ask there.
-  if (!isTrial || answer === 'paired') hasChromeMissed = answer === 'unpaired'
   if (answer === 'paired') {
     // A browser answering as the account shows the switch took: the rotation need not wait for a response to say so. The person's pick it leaves be until one all the same.
     untaken.delete(target.id)
@@ -1276,16 +1429,28 @@ async function connectingChrome(
   if (to.id !== target.id) await leaveVisit($, to, start === undefined ? undefined : await startReason($, start), start === undefined && isPick)
   // The visit is where the new session stays: said as any switch is, once made.
   else if (start !== undefined && isVisit) toastSwitched($, await getView($), { id: start.id, from: from.id, since: 0, why: await startReason($, start) })
-  if (!isQuiet && answer === 'paired') tell($, `Claude in Chrome is connected as Claude account ${label(target)}.`)
-  if (!isQuiet && answer === 'unpaired') {
+  if (isTold()) {
     const back = isTrial ? view.accounts.find(a => a.id === view.chromeAccountId) : undefined
-    tell(
-      $,
-      `No Chrome extension answers as Claude account ${label(target)}. Open Chrome and check its Claude extension is signed in with that email; if it is, restart Chrome${isTrial ? ' and try again' : ''}.` +
-        (back === undefined ? '' : ` Claude in Chrome goes back to account ${label(back)}.`),
-    )
+    const goesBack = back === undefined ? '' : ` Claude in Chrome goes back to account ${label(back)}.`
+    if (answer === 'paired') tell($, `Claude in Chrome is connected as Claude account ${label(target)}.`)
+    if (answer === 'unpaired') {
+      tell(
+        $,
+        `No Chrome extension answers as Claude account ${label(target)}. Open Chrome and check its Claude extension is signed in with that email; if it is, restart Chrome${isTrial ? ' and try again' : ''}.` +
+          goesBack,
+      )
+    }
+    if (answer === 'failed') tell($, `Claude in Chrome didn't answer as Claude account ${label(target)}. ${isTrial ? 'Try again.' : 'Press Connect to try again.'}` + goesBack)
+    // The connection before stands, claimed by no one: a trial is the person's to press again; the extension's account, Claude's next browser call connects.
+    if (answer === undefined) {
+      tell(
+        $,
+        `Claude in Chrome didn't connect as Claude account ${label(target)}: Claude Code didn't run its reconnect, as after you press Esc. ` +
+          (isTrial ? 'Try again.' : "It connects at Claude's next browser call."),
+      )
+    }
   }
-  return { target, answer, isVisit }
+  return { target, ...(answer === undefined ? {} : { answer }), isVisit }
 }
 
 /**
@@ -1300,12 +1465,25 @@ async function leaveVisit($: Host, to: Account, why?: string, isPick = false): P
   const view = await getView($)
   const health = view.health[to.id]?.kind
   const canServe = health !== 'login-needed' && health !== 'logging-in' && !shouldLeave({ ...view, activeId: to.id }, now)
-  if (view.rotateTo === 'off' || canServe || isPick) {
+  if (view.rotateTo === 'off' || canServe || isPick || isKept({ ...view, activeId: to.id }, now)) {
     await switchTo($, to, why ?? 'back from connecting Claude in Chrome', { isQuiet: why === undefined, isPicked: isPick })
     return
   }
   const target = pickTarget({ ...view, accounts: view.accounts.filter(a => !untaken.has(a.id)) }, now)
   if (target !== undefined) await switchTo($, target, whyLeave({ ...view, activeId: to.id }, now))
+}
+
+/** Connect, once the hook that asks for it is done: the turn waits on the hook, and Connect's /mcp reconnect waits on the turn. */
+function scheduleConnect($: Host): void {
+  isChromeScheduled = true
+  $.clock.after(0, () => void connectChrome($).catch(error => debug($, `Chrome connect failed: ${String(error)}`)))
+}
+
+/** A press that moves the session waits out Connect's visit: a move now would have Connect ask as another account, and its way back undo the move. */
+function unlessConnecting($: Host, work: () => Promise<unknown>): Promise<unknown> {
+  if (!isConnectingChrome && !isChromeScheduled) return work()
+  tell($, 'Claude in Chrome is connecting, which takes under a minute: press again once it is done.')
+  return Promise.resolve(undefined)
 }
 
 /**
@@ -1317,8 +1495,9 @@ async function leaveVisit($: Host, to: Account, why?: string, isPick = false): P
  */
 async function onBrowserCall($: Host, isUnanswered: boolean): Promise<string | undefined> {
   const view = await getView($)
-  const isSure = movedAt === undefined || (await $.clock.now()) - movedAt >= SETTLE_MS
-  const as = view.chrome?.as ?? (isSure ? view.activeId : undefined)
+  const isSure = await isSettled($)
+  // Only a first connection is made as the login in use: one on record keeps its account, or none, as Connect left it.
+  const as = view.chrome !== undefined ? view.chrome.as : isSure ? view.activeId : undefined
   const chrome = { ...(as === undefined ? {} : { as }), isPaired: !isUnanswered, ...(isUnanswered ? { hasFailed: true } : {}) }
   const after = await setView($, v => ({ ...v, hasChrome: true, chrome }))
   if (!isUnanswered) {
@@ -1333,11 +1512,11 @@ async function onBrowserCall($: Host, isUnanswered: boolean): Promise<string | u
     return chromeNote(after, 'unset')
   }
   // Where Connect can't run: connected as the extension's account already, so Chrome may be closed, or the session can't move there.
-  if (!canConnectChrome(after)) return chromeNote(after, after.chrome?.as === after.chromeAccountId ? 'no-browser' : 'blocked')
+  if (!canConnectChrome(after)) return chromeNote(after, after.chrome?.as === after.chromeAccountId ? 'no-browser' : unconnectableKind(after))
+  if (isChromeSignedOut(after)) return chromeNote(after, 'signed-out')
   isChromeAwaited = true
   if (hasChromeMissed) return chromeNote(after, 'no-browser')
-  // Once this hook is done: the turn waits on it, and Connect's /mcp reconnect waits on the turn.
-  $.clock.after(0, () => void connectChrome($).catch(error => debug($, `Chrome connect failed: ${String(error)}`)))
+  scheduleConnect($)
   return chromeNote(after, 'connecting')
 }
 
@@ -1456,7 +1635,7 @@ async function removeAccount($: Host, id: string): Promise<void> {
   if (account === undefined || account.slot === '') return
   if (view.activeId === id) {
     const other = view.accounts.find(a => a.id !== id && view.health[a.id]?.kind === 'ok')
-    if (other === undefined || !(await switchTo($, other, `account ${id} is being removed`))) {
+    if (other === undefined || !(await moveByHand($, other, `account ${id} is being removed`))) {
       tell($, `Claude account ${id} is in use and no other account can take over yet; not removed.`)
       return
     }
@@ -1507,12 +1686,30 @@ async function checkActive($: Host): Promise<void> {
   await maybeRotate($)
 }
 
-/** Rotate now: moves to the login the pane's Rotation setting picks, as the rotation would once this one runs low; with it off, the most room. */
+/**
+ * Rotate now: moves to the login the pane's Rotation setting picks, as the
+ * rotation would once this one runs low; with it off, the most room. With
+ * every other login past its leave mark, as this one is, the one with the
+ * most room before its limit.
+ */
 async function rotate($: Host): Promise<void> {
   const view = await getView($)
-  const target = pickTarget(view, await $.clock.now())
+  const target = pickMove(view, await $.clock.now(), true)
   if (target === undefined) tell($, 'No other Claude account can take over right now.')
-  else await switchTo($, target, 'you pressed Rotate now')
+  else await moveByHand($, target, 'you pressed Rotate now')
+}
+
+/**
+ * A move the person makes, with Use now, Rotate now or Remove. Where Claude
+ * Code asks before the conversation goes on there, they are told which answer
+ * goes on, and the move is theirs: the turn it sends nothing for first doesn't
+ * move the window back.
+ */
+async function moveByHand($: Host, target: Account, why: string, options: SwitchOptions = {}): Promise<boolean> {
+  const asks = (await getView($)).accountDialog !== undefined
+  const moved = await switchTo($, target, why, asks ? { ...options, isPicked: true } : options)
+  if (moved && asks) $.ui.toast(pickedDialogText(target), { timeoutMs: 15_000 })
+  return moved
 }
 
 /** Every press starts its work in the background: a sign-in outlives the press. */
@@ -1522,23 +1719,29 @@ function actions($: Host): Actions {
   }
   return {
     togglePane: () => background(togglePane($)),
-    rotate: () => background(rotate($)),
+    rotate: () => background(unlessConnecting($, () => rotate($))),
     signInAll: () => background(signInAll($)),
     signInOne: id => background(signInOne($, id)),
     cancelSignIn: () => background(Promise.resolve(running?.return({ code: null, signal: 'SIGTERM' }))),
     add: () => background(addAccount($)),
     use: id =>
       background(
-        getView($).then(view => {
+        unlessConnecting($, async () => {
+          const view = await getView($)
           const account = view.accounts.find(a => a.id === id)
-          return account === undefined ? false : switchTo($, account, 'you picked it', { isPicked: true })
+          if (account === undefined) return false
+          const moved = await moveByHand($, account, 'you picked it', { isPicked: true })
+          // Picked past its leave mark, it is the person's to use up: the rotation leaves the window there until its limit.
+          if (moved && isSpent(view.readings[id], await $.clock.now(), view.leaveAt, viewScope(view))) await setView($, v => ({ ...v, keptId: id }))
+          return moved
         }),
       ),
     askRemove: id => background(setView($, v => ({ ...v, removing: id }))),
-    remove: id => background(removeAccount($, id)),
+    remove: id => background(unlessConnecting($, () => removeAccount($, id))),
     setFooter: change => background(setFooter($, change)),
     setRotateTo: rotateTo => background(setRotateTo($, rotateTo)),
     setStartOn: startOn => background(setStartOn($, startOn)),
+    setLeaveAt: change => background(setLeaveAt($, change)),
     tryChromeAccount: id => background(tryChromeAccount($, id)),
     toggleChromeOthers: () => background(setView($, v => ({ ...v, isChromeOthersShown: !v.isChromeOthersShown }))),
     connectChrome: () => background(connectChrome($)),
@@ -1553,28 +1756,51 @@ async function noteModel($: Host, model: string): Promise<boolean> {
   return true
 }
 
+/** The mod's version, as its manifest states it. */
+async function ownVersion($: Host): Promise<string | undefined> {
+  try {
+    const { version } = JSON.parse(await $.fs.read(`${$.plugin.root}/.claude-plugin/plugin.json`)) as { version?: unknown }
+    return typeof version === 'string' ? version : undefined
+  } catch (error) {
+    await debug($, `reading the mod's version failed: ${String(error)}`)
+    return undefined
+  }
+}
+
 /** First run makes the normal login number 1; then: which login this session uses, and Claude in Chrome connected as the extension's account. */
-async function boot($: Host, isInteractive: boolean): Promise<void> {
+async function boot($: Host, isInteractive: boolean, open: () => void = () => {}): Promise<void> {
   // Terminal.app is the terminal that names itself so and draws block characters from its font.
   const hasFontBlocks = (await $.env.get('TERM_PROGRAM')) === 'Apple_Terminal'
-  await setView($, v => ({ ...v, hasFontBlocks }))
-  if ((await loadAccounts($)).length === 0) await saveAccounts($, [{ id: '1', slot: '' }])
+  const version = await ownVersion($)
+  await setView($, v => ({ ...v, hasFontBlocks, ...(version === undefined ? {} : { version }) }))
+  let accounts = await loadAccounts($)
+  if (accounts.length === 0) {
+    accounts = [{ id: '1', slot: '' }]
+    await saveAccounts($, accounts)
+  }
+  // A switch made while the mod starts sets the account in use itself, and is not to be overwritten with the one read here.
+  const movedBefore = movedAt
+  const slot = await slotInUse($)
+  let active = accounts.find(a => a.slot === slot)
+  if (active === undefined) {
+    // Started on a slot nobody registered (set by hand, or by another tool): adopt it.
+    active = { id: freeId(accounts), slot }
+    accounts = [...accounts, active]
+    await saveAccounts($, accounts)
+  }
+  const activeId = active.id
   const sessionId = await $.session.id().catch(() => undefined)
   const model = await $.session.model().catch(() => undefined)
   // The mod starts again at every reload of its code, in a session by then at work: only its first start is a window opening.
   const isOpening = (await getView($)).hasStarted !== true
   await mergeStore($)
-  await setView($, v => ({ ...v, hasStarted: true, ...(sessionId === undefined ? {} : { sessionId }), ...(model === undefined ? {} : { model }) }))
-  await dropOldMoves($)
-  const { account, slot } = await inStep(async () => {
-    const shown = await showSlotInUse($, 'start')
-    await checkSwitching($, shown.slot)
-    return shown
-  })
-  const activeId = account.id
+  await setView($, v => ({ ...v, ...(movedAt === movedBefore ? { activeId } : {}), hasStarted: true, ...(sessionId === undefined ? {} : { sessionId }), ...(model === undefined ? {} : { model }) }))
+  await checkSwitching($)
+  await checkDialog($, isInteractive, isOpening)
+  await debug($, `started on account ${(await getView($)).activeId}, slot ${(await slotInUse($)) || 'Claude Code\'s login'}`)
   // A window opening on Claude Code's login, with "a fresh 5-hour window" picked, may start elsewhere.
   const opened = await getView($)
-  const isStarting = isInteractive && isOpening && slot === '' && opened.startOn === 'fresh' && opened.isSwitchBlocked !== true
+  const isStarting = isInteractive && isOpening && slot === '' && opened.startOn === 'fresh' && canMove(opened)
   // The pick goes by readings taken now, as far as the logins can be read: the store's may be old, and say nothing of a sign-in lost since.
   if (isStarting) await checkAccounts($)
   const start = isStarting
@@ -1584,13 +1810,18 @@ async function boot($: Host, isInteractive: boolean): Promise<void> {
       })
     : undefined
   const startOn = start !== undefined && start.id !== activeId ? start : undefined
+  // A reload leaves Claude in Chrome as it was: connected, or to connect at the first browser call that finds no browser.
+  // One in the middle of Connect's visit ended the visit, and its mark goes.
+  if (!isOpening && !isConnectingChrome && (await getView($)).chromeConnecting !== undefined) await setView($, v => ({ ...v, chromeConnecting: undefined }))
   // First, while the session can still move: the rotation waits for it. Connect's visit ends where the session starts.
-  if (isInteractive && shouldConnectAtOpen(await getView($), await $.clock.now())) {
+  if (isInteractive && isOpening && shouldConnectAtOpen(await getView($), await $.clock.now())) {
     void connectChrome($, true, undefined, startOn).catch(error => debug($, `Chrome connect failed: ${String(error)}`))
   } else if (startOn !== undefined) {
     // A move that fails leaves the session on Claude Code's login, and the checks below their turn.
     await switchTo($, startOn, await startReason($, startOn), { isOpening: true }).catch(error => debug($, `starting on account ${startOn.id} failed: ${String(error)}`))
   }
+  // A browser call held for the opening finds Connect under way, or the session where it starts.
+  open()
   // A live sign-in names its login as it checks; one whose token has run out, from what `claude auth login` left in its folder.
   if (isStarting) await maybeRotate($)
   else await checkAll($)
@@ -1602,67 +1833,82 @@ async function boot($: Host, isInteractive: boolean): Promise<void> {
   }
 }
 
-/** A /clear's new session starts with no state and no session.start: it takes the view on, and starts as a reload does. */
-function resumeAfterClear($: Host): Promise<void> {
-  resuming ??= putBackAfterClear($).finally(() => {
-    resuming = undefined
-  })
-  return resuming
+/** A session ended in this window, as a /clear, /resume or /branch ends one: the next minute's tick or request takes up the new one. */
+let hasSessionEnded = false
+
+/**
+ * A /clear, /resume or /branch ends the window's session and starts another
+ * on the same account. What Claude was to carry on with, or be told once
+ * Claude in Chrome connects, was the conversation before's.
+ */
+function endSession(): void {
+  carryOn?.cancel()
+  carryOn = undefined
+  isChromeAwaited = false
+  isCutByVisit = false
+  hasSessionEnded = true
 }
 
-async function putBackAfterClear($: Host): Promise<void> {
-  const view = cleared
-  if (view !== undefined) {
-    const sessionId = await $.session.id().catch(() => undefined)
-    await setView($, () => ({ ...view, sessionId }))
-    if (view.pending !== undefined && view.pending.isDue !== true) watchSwitch($, view.pending.since)
+/**
+ * Takes up the window's new session: its id, which `claude --resume` takes,
+ * and whether it may switch. Claude Code's security default holds until a
+ * session ends: a window it stopped from switching is checked again.
+ */
+async function takeUpSession($: Host): Promise<void> {
+  if (!hasSessionEnded) return
+  hasSessionEnded = false
+  const sessionId = await $.session.id().catch(() => undefined)
+  const view = await setView($, v => ({ ...v, ...(sessionId === undefined ? {} : { sessionId }) }))
+  if (!view.isSwitchBlocked) return
+  try {
+    await useSlot($)
+    await setView($, v => ({ ...v, isSwitchBlocked: false, isStuckTold: false }))
+  } catch (error) {
+    if (!isRefusal(error)) await debug($, `switch check failed: ${String(error)}`)
   }
-  cleared = undefined
-  isClearing = false
-  await boot($, true)
 }
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
+    isInteractiveSession = e.isInteractive
+    // This start's own: a start again before this boot is done doesn't leave a call waiting on it for good.
+    let open: () => void = () => {}
+    opened = new Promise<void>(resolve => {
+      open = resolve
+    })
     const started = await next(e)
-    void boot($, e.isInteractive).catch(error => debug($, `start failed: ${String(error)}`))
+    void boot($, e.isInteractive, open)
+      .catch(error => debug($, `start failed: ${String(error)}`))
+      .finally(open)
     void $.ui.panes().then(panes => {
       isPaneShown = panes.some(p => p.id === PANE && p.isShown)
     })
     $.clock.every(60_000, () => {
-      if (isClearing) return
-      void mergeStore($)
+      void takeUpSession($)
+        .then(() => refreshDialog($))
+        .then(() => mergeStore($))
         .then(() => settleOnce($, false))
         .then(() => maybeRotate($))
         .catch(error => debug($, `sync failed: ${String(error)}`))
     })
     $.clock.every(10 * 60_000, () => {
-      if (isClearing) return
       void checkAll($).catch(error => debug($, `check failed: ${String(error)}`))
     })
     return started
   })
 
-  // Between a /clear's end and its new session's start the view is empty: the timers wait, and nothing switches on a guess.
+  // At a /clear, /resume or /branch Claude Code then empties the mod's state, and no session.start comes: the window goes on as it was.
+  // Not classic.SessionStart: in a window on a Team seat Claude Code's security default sends classic events past the mod.
   on('session.end', async ($, e, next) => {
-    if (e.reason === 'clear') {
-      isClearing = true
-      cleared = await inStep(() => getView($))
-    }
+    endSession()
     return next(e)
   })
 
-  on('classic.SessionStart', async ($, e, next) => {
-    const started = await next(e)
-    if (e.source === 'clear') void resumeAfterClear($).catch(error => debug($, `start after /clear failed: ${String(error)}`))
-    return started
-  }).catch(($, e, next) => next(e))
-
   // Claude Code reads the sign-in again just before a request: the profile check is sure of a switch only after one.
   on('turn.step', async function* ($, e, next) {
-    if (isClearing) await resumeAfterClear($).catch(error => debug($, `start after /clear failed: ${String(error)}`))
     lastRequestAt = await $.clock.now()
     checks = 0
+    if (e.agentId === undefined) void takeUpSession($).catch(error => debug($, `new session failed: ${String(error)}`))
     // The main loop's model, where no /model told it; a subagent's requests name their own.
     if (e.agentId === undefined && (await noteModel($, e.model))) {
       void maybeRotate($).catch(error => debug($, `rotate failed: ${String(error)}`))
@@ -1684,7 +1930,7 @@ export const register: Register = on => {
   })
 
   on('classic.StopFailure', async ($, e, next) => {
-    void onStopFailure($, e.error).catch(error => debug($, `stop failure handling failed: ${String(error)}`))
+    void onStopFailure($, e.error, e.last_assistant_message).catch(error => debug($, `stop failure handling failed: ${String(error)}`))
     return next(e)
   }).catch(($, e, next) => next(e))
 
@@ -1695,18 +1941,65 @@ export const register: Register = on => {
     return ran
   }).catch(($, e, next) => next(e))
 
-  // While Connect is under way a browser call would connect as the login being left: Claude waits, and is told when to carry on.
+  // Claude uses Chrome only over a connection made as the account picked for the extension: a Chrome answering as another
+  // is another profile. A call over any other, or while Connect is under way, waits while the mod connects it, and Claude is
+  // told when to carry on. In a session with no person at it nothing could carry on: its calls go as they are.
   on('tool.check', { tool: CHROME_TOOL }, async ($, e, next) => {
-    if (!isConnectingChrome || isAskingChrome) return next(e)
-    if (e.tool_use_id !== undefined) isChromeAwaited = true
-    return { decision: 'deny' as const, reason: chromeNote(await getView($), 'held') }
+    if (isAskingChrome) return next(e)
+    // Not for good: a slow check as the window opens doesn't hold the call past this.
+    await Promise.race([opened, $.clock.sleep(OPEN_WAIT_MS)])
+    const view = await getView($)
+    const isSettledNow = await isSettled($)
+    // No await from here to the decision: calls checked together each see what the one before decided.
+    const isUnderWay = isConnectingChrome || isChromeScheduled
+    if (!isUnderWay && (!isInteractiveSession || isChromeOnPick(view, isSettledNow))) return next(e)
+    if (e.tool_use_id !== undefined) heldCalls.add(e.tool_use_id)
+    const deny = (reason: string) => ({ decision: 'deny' as const, reason })
+    // What keeps Connect from it: the session can't move there, or the account needs a sign-in.
+    const stop = !canConnectChrome(view) ? unconnectableKind(view) : isChromeSignedOut(view) ? 'signed-out' : undefined
+    // Claude's own call, in the main loop or a subagent's. A plugin's or a hook's starts no Connect, and nothing tells it to carry on.
+    if (next.origin.plugin !== 'engine' || e.tool_use_id === undefined) return deny(chromeNote(view, stop ?? 'unready'))
+    // A subagent hears no message once it's connected: the main loop does.
+    const isAgent = e.agentId !== undefined
+    if (isUnderWay) {
+      if (!isAgent) isChromeAwaited = true
+      return deny(chromeNote(view, 'held', isAgent))
+    }
+    // Where Connect can't run, or already ran this turn and didn't connect it: the band says what to do.
+    const kind = stop ?? (hasChromeTried ? 'unconnected' : undefined)
+    if (kind !== undefined) {
+      if (kind === 'unconnected' && !isAgent) isChromeAwaited = true
+      const after = await setView($, v => ({ ...v, hasChrome: true, chrome: { ...(v.chrome ?? { isPaired: false }), hasFailed: true } }))
+      return deny(chromeNote(after, kind, isAgent))
+    }
+    if (!isAgent) isChromeAwaited = true
+    hasChromeTried = true
+    scheduleConnect($)
+    return deny(chromeNote(view, 'held', isAgent))
   }).catch(($, e, next) => next(e))
+
+  // One Connect a turn on Claude's behalf: a new one, as the person's next message starts, may try again. One the mod's own
+  // prompt starts may not, or a Connect that keeps failing would visit again and again with no one at the session.
+  on('turn.start', async ($, e, next) => {
+    if (e.agentId === undefined && !isOwnPrompt(e.text)) hasChromeTried = false
+    return next(e)
+  })
+
+  // A turn the person stopped is not Claude's to carry on: a Connect that lands later tells no one to.
+  on('session.stop', async ($, e, next) => {
+    if (e.isTurnRunning) {
+      isChromeAwaited = false
+      isCutByVisit = false
+    }
+    return next(e)
+  })
 
   // Claude Code's words for a browser call that found no browser send the person to /login, which here signs in the wrong account.
   on('tool.call', { tool: CHROME_TOOL }, async ($, e, next) => {
     const done = await next(e)
-    // The mod's own question to Claude in Chrome is answered where it asked.
-    if (done.deny !== undefined || isAskingChrome) return done
+    // The mod's own question to Claude in Chrome is answered where it asked; a call it held back reached no browser.
+    const isHeld = e.tool_use_id !== undefined && heldCalls.delete(e.tool_use_id)
+    if (done.deny !== undefined || isAskingChrome || isHeld) return done
     const note = await onBrowserCall($, isUnansweredCall(e.tool, done.text ?? '', done.isError === true)).catch(async error => {
       await debug($, `browser call handling failed: ${String(error)}`)
       return undefined

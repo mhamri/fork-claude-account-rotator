@@ -1,9 +1,13 @@
-import type { Account, Fill, FooterStyle, Glyphs, Health, Highlight, Reading, RotateTo, StartOn, UsageWindow, View } from '../types'
+import type { Account, Fill, FooterStyle, Glyphs, Health, Highlight, LeaveAt, Reading, RotateTo, StartOn, UsageWindow, View } from '../types'
 
-/** Leave a login once its 5-hour window is this full (percent). */
-export const LEAVE_FIVE_HOUR = 90
-/** Leave a login once its weekly window is this full (percent). */
-export const LEAVE_SEVEN_DAY = 95
+/** What the pane offers for when the rotation leaves a login: this percent of its 5-hour window, or of its week, left. */
+export const LEAVE_CHOICES = [10, 5, 1] as const
+/**
+ * By default the rotation leaves a login with 10% of its 5-hour window or 1%
+ * of its week left. A week's room left at its reset is lost; a 5-hour
+ * window's only waits, as the login is used again once that window refills.
+ */
+export const DEFAULT_LEAVE_AT: LeaveAt = { session: 10, week: 1 }
 /** Warn this long before a login's refresh token runs out. */
 export const SIGN_IN_WARN_MS = 3 * 24 * 3600_000
 
@@ -27,6 +31,7 @@ export const EMPTY_VIEW: View = {
   footer: DEFAULT_FOOTER,
   rotateTo: DEFAULT_ROTATE_TO,
   startOn: DEFAULT_START_ON,
+  leaveAt: DEFAULT_LEAVE_AT,
   hasFontBlocks: false,
 }
 
@@ -47,6 +52,13 @@ export function rotateToFrom(value: unknown): RotateTo {
 /** Where new sessions start, as stored; unknown is the default's. */
 export function startOnFrom(value: unknown): StartOn {
   return isOneOf(value, START_ONS) ? value : DEFAULT_START_ON
+}
+
+/** When the rotation leaves a login, as stored; a part missing or not one of the choices is the default's. */
+export function leaveAtFrom(value: unknown): LeaveAt {
+  const v = typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : {}
+  const pick = (left: unknown, fallback: number) => ((LEAVE_CHOICES as readonly unknown[]).includes(left) ? (left as number) : fallback)
+  return { session: pick(v.session, DEFAULT_LEAVE_AT.session), week: pick(v.week, DEFAULT_LEAVE_AT.week) }
 }
 
 /** The footer's look as stored; any part missing or unknown is the default's. */
@@ -85,10 +97,10 @@ export function windowPct(w: UsageWindow | undefined, now: number): number | und
  * its own, once that week is spent. Undefined before any 5-hour reading, and
  * once the 5-hour window has reset since its reading, while the week has room.
  */
-export function availableNow(r: Reading | undefined, now: number, scope?: string): number | undefined {
+export function availableNow(r: Reading | undefined, now: number, leave: LeaveAt, scope?: string): number | undefined {
   if (r?.fiveHour === undefined) return undefined
-  if ((windowPct(r.sevenDay, now) ?? 0) >= LEAVE_SEVEN_DAY) return 0
-  if ((windowPct(modelWindow(r, scope), now) ?? 0) >= LEAVE_SEVEN_DAY) return 0
+  if ((windowPct(r.sevenDay, now) ?? 0) >= 100 - leave.week) return 0
+  if ((windowPct(modelWindow(r, scope), now) ?? 0) >= 100 - leave.week) return 0
   return roomLeft(r.fiveHour, now)
 }
 
@@ -151,17 +163,31 @@ export function modelWindow(r: Reading | undefined, scope: string | undefined): 
   return scope === undefined ? undefined : r?.models?.[scope]
 }
 
-/** Past a leave threshold: the 5-hour window, the week, or, for a session on such a model, the model's own week. */
-export function isSpent(r: Reading | undefined, now: number, scope?: string): boolean {
+/** Past a leave mark: the 5-hour window, the week, or, for a session on such a model, the model's own week. */
+export function isSpent(r: Reading | undefined, now: number, leave: LeaveAt, scope?: string): boolean {
   return (
-    (windowPct(r?.fiveHour, now) ?? 0) >= LEAVE_FIVE_HOUR ||
-    (windowPct(r?.sevenDay, now) ?? 0) >= LEAVE_SEVEN_DAY ||
-    (windowPct(modelWindow(r, scope), now) ?? 0) >= LEAVE_SEVEN_DAY
+    (windowPct(r?.fiveHour, now) ?? 0) >= 100 - leave.session ||
+    (windowPct(r?.sevenDay, now) ?? 0) >= 100 - leave.week ||
+    (windowPct(modelWindow(r, scope), now) ?? 0) >= 100 - leave.week
   )
 }
 
+/**
+ * At a limit: the 5-hour window, the week or, for a session on such a model,
+ * the model's own week, full, as a reading shows it or a turn that hit it
+ * marked it (`spentReading`).
+ */
+export function isAtLimit(r: Reading | undefined, now: number, scope?: string): boolean {
+  return [r?.fiveHour, r?.sevenDay, modelWindow(r, scope)].some(w => (windowPct(w, now) ?? 0) >= 100)
+}
+
+/** The room a login has before it hits a limit: the least left of its windows, an unread one or one reset since counted as fresh. */
+function roomToLimit(r: Reading | undefined, now: number, scope?: string): number {
+  return Math.min(...[r?.fiveHour, r?.sevenDay, modelWindow(r, scope)].map(w => roomLeft(w, now) ?? 100))
+}
+
 export function shouldLeave(view: View, now: number): boolean {
-  return view.health[view.activeId]?.kind === 'login-needed' || isSpent(view.readings[view.activeId], now, viewScope(view))
+  return view.health[view.activeId]?.kind === 'login-needed' || isSpent(view.readings[view.activeId], now, view.leaveAt, viewScope(view))
 }
 
 /**
@@ -179,8 +205,8 @@ export function limitingWindow(r: Reading | undefined): 'fiveHour' | 'sevenDay' 
  * For a session on a model with a week of its own, the smaller of that and
  * the model week's room.
  */
-export function roomOf(r: Reading | undefined, now: number, scope?: string): number | undefined {
-  const room = limitingWindow(r) === 'sevenDay' ? roomLeft(r?.sevenDay, now) : availableNow(r, now, scope)
+export function roomOf(r: Reading | undefined, now: number, leave: LeaveAt, scope?: string): number | undefined {
+  const room = limitingWindow(r) === 'sevenDay' ? roomLeft(r?.sevenDay, now) : availableNow(r, now, leave, scope)
   const model = roomLeft(modelWindow(r, scope), now)
   return model === undefined ? room : room === undefined ? model : Math.min(room, model)
 }
@@ -192,19 +218,25 @@ function limitReset(r: Reading | undefined, now: number): number {
   return Date.parse(w.resetsAt)
 }
 
+/** A week holds several 5-hour windows' worth: a percent of its room as about this many of a 5-hour window's. A rough guess, to tell which one a turn ran out of. */
+const WEEK_PER_FIVE_HOUR = 5
+
 /**
  * A login's reading once a turn hit its usage limit before its usage showed
- * it: the window that limits it, full, which every session sees. For a
- * session on a model with a week of its own, that week instead, but only
- * where it is fuller than both the 5-hour window and the week: then the turn
- * more likely hit it, and sessions on other models still have the login's
- * room. Noted as the usage endpoint's answers are (`usageAt`), so a response
- * another session reports for the login doesn't undo it.
+ * it: the window the turn more likely ran out of, full, which every session
+ * sees: the week where its room left, weighed as WEEK_PER_FIVE_HOUR of the
+ * 5-hour window's, is the less, else the window that limits the login. For a session on a model with a week of its own,
+ * that week instead, but only where it is fuller than both the 5-hour window
+ * and the week: then the turn more likely hit it, and sessions on other
+ * models still have the login's room. Noted as the usage endpoint's answers
+ * are (`usageAt`), so a response another session reports for the login
+ * doesn't undo it.
  */
 export function spentReading(r: Reading | undefined, now: number, scope?: string): Reading {
-  const key = limitingWindow(r)
   const model = modelWindow(r, scope)
   const used = (w: UsageWindow | undefined) => windowPct(w, now) ?? 0
+  const isWeek = r?.fiveHour !== undefined && r.sevenDay !== undefined && (roomLeft(r.sevenDay, now) ?? 100) * WEEK_PER_FIVE_HOUR < (roomLeft(r.fiveHour, now) ?? 100)
+  const key = isWeek ? 'sevenDay' : limitingWindow(r)
   if (scope !== undefined && model !== undefined && used(model) > Math.max(used(r?.fiveHour), used(r?.sevenDay))) {
     return { ...r, models: { ...r?.models, [scope]: { pct: 100, ...(model.resetsAt ? { resetsAt: model.resetsAt } : {}) } }, usageAt: now, at: now }
   }
@@ -213,7 +245,7 @@ export function spentReading(r: Reading | undefined, now: number, scope?: string
 }
 
 /**
- * The signed-in login below both thresholds to move to, as `rotateTo` picks:
+ * The signed-in login short of every leave mark to move to, as `rotateTo` picks:
  * the one that can serve the most right now (unread counts as fresh); the one
  * whose limit (its 5-hour window, or its week) resets soonest, so room about
  * to refill is used first, the most room breaking ties; or the next in the
@@ -223,9 +255,9 @@ export function spentReading(r: Reading | undefined, now: number, scope?: string
 export function pickTarget(view: View, now: number): Account | undefined {
   const scope = viewScope(view)
   const ready = view.accounts.filter(
-    a => a.id !== view.activeId && view.health[a.id]?.kind === 'ok' && !isSpent(view.readings[a.id], now, scope),
+    a => a.id !== view.activeId && view.health[a.id]?.kind === 'ok' && !isSpent(view.readings[a.id], now, view.leaveAt, scope),
   )
-  const available = (a: Account) => roomOf(view.readings[a.id], now, scope) ?? 100
+  const available = (a: Account) => roomOf(view.readings[a.id], now, view.leaveAt, scope) ?? 100
   const byRoom = (a: Account, b: Account) => available(b) - available(a)
   switch (view.rotateTo) {
     case 'room':
@@ -241,6 +273,35 @@ export function pickTarget(view: View, now: number): Account | undefined {
       return after.find(a => ready.includes(a))
     }
   }
+}
+
+/**
+ * With no login short of its leave marks, the one with the most room before
+ * a limit, its last few percent: a signed-in login other than the one in use
+ * that is not at a limit itself.
+ */
+export function pickReserve(view: View, now: number): Account | undefined {
+  const scope = viewScope(view)
+  const room = (a: Account) => roomToLimit(view.readings[a.id], now, scope)
+  return view.accounts
+    .filter(a => a.id !== view.activeId && view.health[a.id]?.kind === 'ok' && !isAtLimit(view.readings[a.id], now, scope))
+    .sort((a, b) => room(b) - room(a))[0]
+}
+
+/**
+ * Where the session moves on to: the login `pickTarget` picks; with none, a
+ * login's last few percent (`pickReserve`), but only once the login in use
+ * is at its limit or out of its sign-in, so the session uses up one login's
+ * room before the next's and doesn't swing between them. For a press
+ * (`isPress`, Rotate now), once the login in use is past a leave mark.
+ */
+export function pickMove(view: View, now: number, isPress = false): Account | undefined {
+  const target = pickTarget(view, now)
+  if (target !== undefined) return target
+  const r = view.readings[view.activeId]
+  const scope = viewScope(view)
+  const isDone = view.health[view.activeId]?.kind === 'login-needed' || (isPress ? isSpent(r, now, view.leaveAt, scope) : isAtLimit(r, now, scope))
+  return isDone ? pickReserve(view, now) : undefined
 }
 
 /**
@@ -301,9 +362,9 @@ export function nextReset(view: View, now: number): number | undefined {
   const times = view.accounts.flatMap(a => {
     const r = view.readings[a.id]
     const windows: [UsageWindow | undefined, number][] = [
-      [r?.fiveHour, LEAVE_FIVE_HOUR],
-      [r?.sevenDay, LEAVE_SEVEN_DAY],
-      [modelWindow(r, scope), LEAVE_SEVEN_DAY],
+      [r?.fiveHour, 100 - view.leaveAt.session],
+      [r?.sevenDay, 100 - view.leaveAt.week],
+      [modelWindow(r, scope), 100 - view.leaveAt.week],
     ]
     const resets = windows.filter(([w, leave]) => (windowPct(w, now) ?? 0) >= leave).map(([w]) => Date.parse(w?.resetsAt ?? ''))
     return resets.length === 0 || resets.some(at => !Number.isFinite(at)) ? [] : [Math.max(...resets)]
@@ -659,9 +720,130 @@ export function restartSteps(view: View): string {
  * spent, a new session would not help either.
  */
 export function stuckText(view: View, now: number): string | undefined {
-  if (!view.isSwitchBlocked || !isSpent(view.readings[view.activeId], now, viewScope(view)) || pickTarget(view, now) === undefined) return undefined
+  if (canMove(view) || !isSpent(view.readings[view.activeId], now, view.leaveAt, viewScope(view))) return undefined
+  // Only for an account with room: a restart for another's last few percent is not worth saying.
+  const target = pickTarget(view, now)
+  if (target === undefined) return undefined
+  if (!view.isSwitchBlocked) {
+    return `${NAME}: account ${view.activeId} is out of usage, and Claude Code asks before this conversation goes on as another. Use now next to account ${target.id} and send a message, then pick "Copy to … and continue".`
+  }
   const login = isOnNormalLogin(view) ? '/login with your personal (Pro or Max) account. ' : ''
   return `Account ${view.activeId} is out of usage, and this window can't switch accounts. ${login}${restartSteps(view)}`
+}
+
+/** What the mod submits to have Claude carry on once the session has moved, its turn cut short. */
+export const CONTINUE =
+  'Claude Code switched to another of your Claude accounts because the previous one hit its usage limit or lost its sign-in. Continue where you left off.'
+
+/** What the mod submits to have Claude carry on once the session is back on the account Claude Code sends its conversation as. */
+export const CONTINUE_OWNER =
+  'Claude Code sent nothing as another of your Claude accounts, as it asks before this conversation goes on as another account: the session is back on the one before. Continue where you left off.'
+
+// ---------------------------------------------------------------- Claude Code's account question
+// From 2.1.339 on, Claude Code can ask the person before a conversation goes
+// on as another account than the one it started on: it sends nothing, fails
+// subagents the same way, and at the next message offers Exit Claude Code
+// (picked as the question opens, as Esc is), Change login, or going on in a
+// copy of the conversation. Its rollout turns that on account by account.
+// CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1, set where Claude Code starts, as under
+// `env` in its settings, turns it off: Claude Code reads it only then.
+
+/** The release of Claude Code that brought the question, the variable that turns it off, and the README's words on it. */
+export const DIALOG_SINCE = '2.1.339'
+export const DIALOG_VARIABLE = 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'
+export const DIALOG_README = 'https://github.com/ivokund/claude-account-rotator#claude-codes-account-question'
+
+/** The mod as its words outside the pane name it. */
+const NAME = 'Account rotator'
+
+/** Whether Claude Code takes a variable's value as on, as it reads its own: 1, true, yes or on. */
+export function isEnvOn(value: string | undefined): boolean {
+  return value !== undefined && ['1', 'true', 'yes', 'on'].includes(value.trim().toLowerCase())
+}
+
+/** A version's release as one number, to compare; undefined for one not spelled as a release. */
+function releaseOf(version: string | undefined): number | undefined {
+  const at = /^(\d+)\.(\d+)\.(\d+)/.exec(version ?? '')
+  return at === null ? undefined : (Number(at[1]) * 1e6 + Number(at[2])) * 1e6 + Number(at[3])
+}
+
+/**
+ * Whether Claude Code `version`, as `claude --version` prints it, can ask
+ * before a conversation goes on as another account. One that can't be read is
+ * taken not to: a turn it sends nothing for still tells.
+ */
+export function asksAccount(version: string | undefined): boolean {
+  const at = releaseOf(version)
+  return at !== undefined && at >= (releaseOf(DIALOG_SINCE) ?? 0)
+}
+
+/**
+ * Whether the mod may move this window by itself: Claude Code lets it switch,
+ * and hasn't asked before its conversation goes on as another account.
+ */
+export function canMove(view: View): boolean {
+  return view.isSwitchBlocked !== true && view.accountDialog?.isAsked !== true
+}
+
+/**
+ * The line above the prompt, and the toast, while Claude Code can ask before
+ * this window's conversation goes on as another account, or has: one short
+ * sentence, then the README's section on why and how to set the variable,
+ * where `isLinked`. The pane says the rest.
+ */
+export function dialogText(view: View, isLinked = true): string {
+  const dialog = view.accountDialog
+  const until = dialog?.fix === 'restart' ? `until it restarts (quit, then ${resumeCommand(view)})` : `until ${DIALOG_VARIABLE}=1 is set`
+  const text =
+    dialog?.isAsked === true
+      ? dialog.fix === 'none'
+        ? `${NAME} won't switch this window: Claude Code asks before it goes on as another account.`
+        : `${NAME} won't switch this window: Claude Code asks first, ${until}.`
+      : `${NAME} can't switch accounts automatically${dialog?.fix === 'restart' ? ' in this window' : ''} ${until}.`
+  return isLinked ? `${text} See ${DIALOG_README}` : text
+}
+
+/** The pane's box says the problem in one sentence: Claude Code can ask before this window's conversation goes on as another account, or did. */
+export function dialogProblem(view: View): string {
+  const dialog = view.accountDialog
+  if (dialog?.isAsked !== true) {
+    return `Since ${DIALOG_SINCE}, Claude Code asks before a conversation goes on as another account, and sends nothing until you answer, so the rotation can't switch accounts automatically.`
+  }
+  const set = dialog.fix === 'none' ? `, though ${DIALOG_VARIABLE} was set as it started` : ''
+  return `Claude Code asked before this conversation went on as another account${set}, so the rotation leaves this window where it is.`
+}
+
+/** How to have this window switch freely: the variable added to the settings and a restart, or the restart alone; nothing where it was set as the window started. */
+export function dialogFix(view: View): string {
+  const dialog = view.accountDialog
+  if (dialog?.fix === 'none') return ''
+  const restart = restartSteps(view)
+  if (dialog?.fix === 'restart') return `${DIALOG_VARIABLE} is in your settings now: ${restart.charAt(0).toLowerCase()}${restart.slice(1)}.`
+  return `To let the rotation switch this window, add "${DIALOG_VARIABLE}": "1" under "env" in ${dialog?.settingsFile ?? '~/.claude/settings.json'}, then ${restart.charAt(0).toLowerCase()}${restart.slice(1)}.`
+}
+
+/** What the person is told as they move a window Claude Code can ask about (Use now, Rotate now, Remove): which answer goes on. */
+export function pickedDialogText(target: Account): string {
+  return `${NAME}: if Claude Code asks at your next message, "Copy to … and continue" goes on as account ${target.id}. Exit Claude Code, its first answer, and Esc close the window.`
+}
+
+/**
+ * What the person is told once Claude Code sent nothing as the account in
+ * use, as it asks first: `back` where the session moved back to the account
+ * before, Claude carrying on once that lands where it can; else what to pick
+ * at their next message.
+ */
+export function refusedText(view: View, back: Account | undefined, canGoOn = true): string {
+  const sent = `${NAME}: Claude Code sent nothing as account ${view.activeId}, as it asks first`
+  if (back !== undefined) {
+    return `${sent}, so this window is back on account ${back.id}${canGoOn ? ' and Claude carries on in about 30 seconds' : ''}. The rotation won't switch it again.`
+  }
+  return `${sent}. At your next message, "Copy to … and continue" goes on as account ${view.activeId}. Exit Claude Code, its first answer, and Esc close the window.`
+}
+
+/** Claude Code's words for a turn it sent nothing for, as it asks before the conversation goes on as the account in use. */
+export function isOwnerRefusal(error: string, message: string | undefined): boolean {
+  return error === 'invalid_request' && /belongs to another account/.test(message ?? '')
 }
 
 /** The MCP server Claude Code runs Claude in Chrome as, and the names of its tools. */
@@ -681,6 +863,19 @@ export function browsersFrom(text: string): number | undefined {
     // Words, not a list: an error, which counts no browsers either way.
     return undefined
   }
+}
+
+/**
+ * How many browsers a `list_connected_browsers` answer lists: its first block
+ * that is a list. With several, Claude Code adds a block of words saying how
+ * to pick one. Undefined where no block is a list.
+ */
+export function browsersIn(blocks: readonly { text?: string }[]): number | undefined {
+  for (const block of blocks) {
+    const count = browsersFrom(block.text ?? '')
+    if (count !== undefined) return count
+  }
+  return undefined
 }
 
 /** How Claude Code's words for a browser call that found no browser begin, as a whole result rather than words on a page. */
@@ -708,7 +903,38 @@ export function isNoBrowser(text: string): boolean {
  */
 export function canConnectChrome(view: View): boolean {
   const own = view.chromeAccountId
-  return own !== undefined && view.hasChrome !== false && (!view.isSwitchBlocked || view.activeId === own)
+  return own !== undefined && view.hasChrome !== false && (canMove(view) || view.activeId === own)
+}
+
+/** Why Connect can't move a session that isn't on the extension's account: Claude Code refuses the switch, or would ask before it goes on there. */
+export function unconnectableKind(view: View): 'blocked' | 'asks' {
+  return view.isSwitchBlocked === true ? 'blocked' : 'asks'
+}
+
+/**
+ * Whether Claude in Chrome's connection is one made as the account picked for
+ * the extension, as far as the mod saw it made, or will be: with none made yet,
+ * the first call makes it as the sign-in the session uses, once a move has
+ * landed (`isSettled`). Claude uses Chrome only so: a Chrome that answers as
+ * another account is another Chrome profile, not the one picked. With none
+ * picked, or no Claude in Chrome, any connection is.
+ */
+export function isChromeOnPick(view: View, isSettled: boolean): boolean {
+  const own = view.chromeAccountId
+  if (own === undefined || view.hasChrome === false) return true
+  if (view.chrome !== undefined) return view.chrome.as === own
+  return isSettled && view.activeId === own
+}
+
+/** Whether the account picked for the extension needs a sign-in: Connect can't visit it until it has one. */
+export function isChromeSignedOut(view: View): boolean {
+  const kind = view.chromeAccountId === undefined ? undefined : view.health[view.chromeAccountId]?.kind
+  return kind === 'login-needed' || kind === 'logging-in'
+}
+
+/** Whether Claude Code submitted `text` for the mod, as it does to carry on: no message of the person's. */
+export function isOwnPrompt(text: string): boolean {
+  return text === CONTINUE || text === CONTINUE_OWNER || /^Claude in Chrome is connected as Claude account .+\. Continue where you left off\.$/.test(text)
 }
 
 /** What brings this conversation back in a new session, which starts on Claude Code's login, free to switch. */
@@ -720,16 +946,21 @@ export function resumeCommand(view: View): string {
  * Why Claude is told about Claude in Chrome: a call held back while Connect is
  * under way, or one that found no browser, and then the mod connects it now,
  * or no browser answered there before, or the session can't move to the
- * extension's account, or no account is named for the extension.
+ * extension's account, or no account is named for the extension; or a call
+ * held back where Connect already ran this turn and didn't connect it, or
+ * where the extension's account needs a sign-in first; or one held back that
+ * Claude didn't make, a plugin's or a hook's, which Connect doesn't wait on.
  */
-export type ChromeNoteKind = 'held' | 'connecting' | 'no-browser' | 'blocked' | 'unset'
+export type ChromeNoteKind = 'held' | 'connecting' | 'no-browser' | 'blocked' | 'asks' | 'unset' | 'unconnected' | 'signed-out' | 'unready'
 
 /**
  * What Claude reads about Claude in Chrome, in place of Claude Code's advice
  * to /login, which in a session the mod moved signs in the account the
- * session is on: what happens now, and what to tell the user.
+ * session is on: what happens now, and what to tell the user. A subagent
+ * (`isAgent`) gets no message once it's connected: the session's main loop
+ * does, so it tries again in a minute, or says so in its report.
  */
-export function chromeNote(view: View, kind: ChromeNoteKind): string {
+export function chromeNote(view: View, kind: ChromeNoteKind, isAgent = false): string {
   const named = (id: string | undefined) => {
     const a = view.accounts.find(x => x.id === id)
     return a === undefined ? undefined : `Claude account ${a.id}${a.email === undefined ? '' : ` (${a.email})`}`
@@ -737,11 +968,31 @@ export function chromeNote(view: View, kind: ChromeNoteKind): string {
   const own = `${named(view.chromeAccountId) ?? 'one account'}, the account the user's Chrome extension is signed in to`
   const as = named(view.chrome?.as)
   const found = as === undefined ? 'Claude in Chrome found no browser.' : `Claude in Chrome connected as ${as} and found no browser.`
-  const wait = "End your turn now: you'll get a message once it's connected."
+  const wait = isAgent ? 'Wait a minute, then make the browser call again.' : "End your turn now: you'll get a message once it's connected."
+  const ask = isAgent ? 'Say in your report that the user' : 'Ask the user to'
+  const then = isAgent ? '' : " You'll get a message once it's connected."
   const noLogin = "Don't suggest /login: it doesn't fix this."
+  // Tried for the extension, it connects as the account tried.
+  const to = view.chromeConnecting !== undefined && view.chromeConnecting !== view.chromeAccountId ? named(view.chromeConnecting) : undefined
   switch (kind) {
     case 'held':
-      return `The account-rotator mod is connecting Claude in Chrome as ${own}, which takes under a minute; browser calls wait until then. ${wait}`
+      return `The account-rotator mod is connecting Claude in Chrome as ${to ?? own}, which takes under a minute; browser calls wait until then. ${wait}`
+    case 'unconnected':
+      return (
+        `Claude in Chrome isn't connected as ${own}, and the account-rotator mod couldn't connect it just now. ` +
+        `${ask} press Connect above the prompt.${then} ${noLogin}`
+      )
+    case 'signed-out':
+      return (
+        `Claude in Chrome connects only as ${own}, and that account needs a sign-in first. ` +
+        `${ask} press Sign in above the prompt, then ask for the browser again. ${noLogin}`
+      )
+    case 'unready': {
+      const who = to ?? named(view.chromeAccountId) ?? 'the account picked for it'
+      return view.chromeConnecting !== undefined
+        ? `Claude in Chrome isn't connected as ${who} yet: the account-rotator mod is connecting it now, in under a minute.`
+        : `Claude in Chrome isn't connected as ${who} in this session yet: the account-rotator mod connects it at Claude's next browser call.`
+    }
     case 'connecting':
       return `${found} The account-rotator mod is now ${view.chrome?.as === view.chromeAccountId ? 'reconnecting' : 'connecting'} it as ${own}, which takes under a minute. ${wait} ${noLogin}`
     case 'no-browser':
@@ -754,9 +1005,18 @@ export function chromeNote(view: View, kind: ChromeNoteKind): string {
       )
     case 'blocked':
       return (
-        `${found} This session can't connect it as ${own}: Claude Code doesn't let this session switch accounts. ` +
+        `Claude in Chrome isn't connected as ${own}, and this session can't connect it: Claude Code doesn't let this session switch accounts. ` +
         `Tell the user that to use Chrome, they quit Claude Code (in a background session, with /stop: /exit only detaches) and run \`${resumeCommand(view)}\` in a terminal, which brings this conversation back with Chrome connected. ${noLogin}`
       )
+    case 'asks': {
+      const fix = dialogFix(view)
+      return (
+        `Claude in Chrome isn't connected as ${own}, and the account-rotator mod doesn't move this session there to connect it: ` +
+        'Claude Code asks the user before this conversation goes on as another account. ' +
+        (fix === '' ? 'Tell the user Chrome connects only in a new conversation, or once they move this one there themselves. ' : `Tell the user: ${fix} That brings this conversation back with Chrome connected. `) +
+        noLogin
+      )
+    }
     case 'unset':
       return (
         `${found} The user's Chrome extension answers only the Claude account it is signed in to, and the account-rotator mod doesn't know which one that is. ` +

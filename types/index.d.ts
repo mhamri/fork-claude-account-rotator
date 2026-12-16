@@ -59,6 +59,13 @@ export type RotateTo = 'reset' | 'room' | 'order' | 'off'
  */
 export type StartOn = 'login' | 'fresh'
 
+/**
+ * When the rotation leaves a login, as the percent it has left: of its 5-hour
+ * window (`session`), and of its week (`week`), which a model's own week
+ * (Fable's) follows. Picked in the pane and kept across sessions.
+ */
+export type LeaveAt = { session: number; week: number }
+
 /** The footer's look, picked in the pane and kept across sessions. */
 export type FooterStyle = {
   session: Glyphs
@@ -88,18 +95,18 @@ export type View = {
   health: Record<string, Health>
   /** Who each login's sign-in belongs to: a /login in a session on a login signs in there, whoever it signs in. */
   holders: Record<string, Holder>
-  /** The login this session sends its requests with. */
+  /** The login this window sends its requests with. */
   activeId: string
-  /** This session only: the model its main loop asks for, as its last request named it. */
+  /** This window only: the model its main loop asks for, as its last request named it. */
   model?: string
   /**
-   * This session only: the mod has started in it before. A later start is a
+   * This window only: the mod has started in it before. A later start is a
    * reload of its code, which finds the session at work: only a window that
    * has just opened starts elsewhere.
    */
   hasStarted?: boolean
   /**
-   * This session only: the logins whose token had run out at their last
+   * This window only: the logins whose token had run out at their last
    * check. Only Claude Code renews a token, as a session sends a request, so
    * no session has used such a login lately, and its usage isn't read until one does.
    */
@@ -127,9 +134,32 @@ export type View = {
   rotateTo: RotateTo
   /** Where new sessions start, picked in the pane and kept across sessions. */
   startOn: StartOn
-  /** This session only: Claude Code's security default refuses switching, as on a Team or Enterprise account. */
+  /** When the rotation leaves a login, picked in the pane and kept across sessions. */
+  leaveAt: LeaveAt
+  /**
+   * This window only: the account the person moved it to with Use now while
+   * that account was past a leave mark. The rotation leaves the window there
+   * until the account hits its limit; another move ends it.
+   */
+  keptId?: string
+  /** This window only: the mod's version, from its manifest. */
+  version?: string
+  /** This window only: Claude Code's security default refuses switching, as on a Team or Enterprise account. */
   isSwitchBlocked?: boolean
-  /** This session only: it was told that the login in use is spent and the session can't leave it. */
+  /** This window only: CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG was on as it started, so Claude Code doesn't ask before its conversation goes on as another account. */
+  isDialogOff?: boolean
+  /**
+   * This window only: Claude Code can ask the person before its conversation
+   * goes on as another account than the one it started on, as from 2.1.339
+   * with CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG not on as it started. `isAsked`
+   * once it did, sending nothing: the mod moves the window nowhere by itself
+   * from then on. `fix`: what lets it switch freely: the variable added to
+   * the settings and a restart (`add`), a restart alone, as the settings have
+   * it since (`restart`), or nothing, as it was on as the window started
+   * (`none`). `settingsFile`: where the variable goes.
+   */
+  accountDialog?: { isAsked?: boolean; fix: 'add' | 'restart' | 'none'; settingsFile: string }
+  /** This window only: it was told that the login in use is spent and the session can't leave it. */
   isStuckTold?: boolean
   /**
    * The account the Chrome extension is signed in to, the only one it answers:
@@ -138,19 +168,19 @@ export type View = {
   chromeAccountId?: string
   /** The accounts a Chrome extension has answered as, kept across sessions: the Chrome box lists them. */
   chromeAccountIds?: string[]
-  /** This session only: the Chrome box also lists the accounts no Chrome extension has answered as yet. */
+  /** This window only: the Chrome box also lists the accounts no Chrome extension has answered as yet. */
   isChromeOthersShown?: boolean
-  /** This session only: whether it has Claude in Chrome, once a call to it told. */
+  /** This window only: whether it has Claude in Chrome, once a call to it told. */
   hasChrome?: boolean
-  /** This session only: Claude in Chrome's connection, once made. */
+  /** This window only: Claude in Chrome's connection, once made. */
   chrome?: ChromeLink
-  /** This session only: Connect is under way, to this account. */
+  /** This window only: Connect is under way, to this account. */
   chromeConnecting?: string
-  /** This session's id, which `claude --resume` takes. */
+  /** The id of the window's conversation, which `claude --resume` takes. */
   sessionId?: string
-  /** This session only: the footer draws imitated usage, to judge its look. */
+  /** This window only: the footer draws imitated usage, to judge its look. */
   demo?: boolean
-  /** This session's terminal draws block characters from its font, short of the line, as Terminal.app does. */
+  /** This window's terminal draws block characters from its font, short of the line, as Terminal.app does. */
   hasFontBlocks: boolean
 }
 

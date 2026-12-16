@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine, MockClock } from 'claude-code/testing'
 import type { On, ProcessRunResult, SessionRateLimit, ToolCallArgs } from 'claude-code'
 
-import { DEFAULT_FOOTER, credentialFrom, keychainItem, roomColor } from './model'
+import { CONTINUE, CONTINUE_OWNER, DEFAULT_FOOTER, credentialFrom, keychainItem, roomColor } from './model'
 
 const NOW = Date.parse('2026-10-12T10:00:00Z')
 const HOUR = 3600_000
@@ -21,10 +21,14 @@ type World = {
   files: Record<string, string | null>
   /** Per token, the 5-hour and the week percent used, null for a window the plan does not report; and when the week resets. */
   usage: Record<string, [number | null, number | null, string?]>
+  /** The mod's manifest, as its own plugin.json reads. */
+  manifest?: string
   /** Per token, its Fable week's percent, as the usage endpoint's `limits` lists it. */
   fable?: Record<string, number>
   /** The session's model, as `$.session.model()` answers it. */
   model?: string
+  /** The session's id, as `$.session.id()` answers it: session-1 unless a /clear or a resume started another. */
+  sessionId?: string
   /** access token -> the email of the account it signs in, as the profile endpoint answers */
   owners: Record<string, string>
   /** The token a /login signs in, where the session reads its sign-in, and its plan. */
@@ -40,8 +44,19 @@ type World = {
   /** Ids of the panes open now. */
   panes: string[]
   toasts: string[]
-  /** The session's environment beyond USER and HOME. */
+  /** The notifications sent, as `$.ui.notify` takes them. */
+  notified: string[]
+  /** The session's environment beyond USER, HOME and CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG. */
   env: Record<string, string>
+  /**
+   * Claude Code asks before the conversation goes on as another account, as
+   * CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG isn't set: by default it is, as the
+   * README has it set. `version`: Claude Code's, 2.1.346 unless given.
+   */
+  asksAccount?: boolean
+  version?: string
+  /** Claude Code's settings, merged, as `$.settings.read()` answers them now. */
+  settings?: Record<string, unknown>
   /** Claude Code's security policy refuses every switch, as in a session on a Team seat. */
   refuseEnv?: boolean
   /** A switch fails for a reason of its own, not the policy's. */
@@ -52,9 +67,12 @@ type World = {
    * Claude in Chrome, where the session has it: the slots of the accounts a
    * Chrome extension is signed in to, one per Chrome profile, and the slot its
    * connection was made as. `asText`: Claude Code words a call that finds no
-   * browser as an ordinary result, not an error.
+   * browser as an ordinary result, not an error. `reconnect`: how the next
+   * `/mcp reconnect` goes: refused, as Claude Code refuses a plugin's command
+   * after a Stop until the person sends input, or run and failed, the server
+   * left without its tools (`isGone`) until a reconnect that works.
    */
-  chrome?: { extensions: string[]; as?: string; asText?: boolean }
+  chrome?: { extensions: string[]; as?: string; asText?: boolean; reconnect?: 'refused' | 'failed'; isGone?: boolean }
   /** The slot in use at each of the mod's calls to Claude in Chrome, the session having it or not. */
   chromeAsked: string[]
   /** The slash commands the mod ran, as typed. */
@@ -84,7 +102,9 @@ type World = {
    * session would meanwhile.
    */
   shared?: Record<string, unknown>
+  /** Holds a read of a store key, as another process's slow disk would: the session goes on meanwhile. */
   storeGate?: (key: string) => Promise<void> | undefined
+  /** Holds a setting of the slot, as Claude Code would while busy: the session goes on meanwhile. */
   envGate?: (value: string) => Promise<void> | undefined
 }
 
@@ -137,8 +157,9 @@ function world(on: On, w: World, store: Record<string, unknown>): MockClock {
     })
     on('store.keys', () => ({ value: Object.keys(shared) }))
   }
-  const env: Record<string, string> = { USER: 'tester', HOME, ...w.env }
+  const env: Record<string, string> = { USER: 'tester', HOME, ...(w.asksAccount === true ? {} : { CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG: '1' }), ...w.env }
   let slot = w.env.CLAUDE_SECURESTORAGE_CONFIG_DIR ?? ''
+  // The slot read back is the one last set: a switch shows in the session's environment at once.
   on('env.get', (_$, e) => ({ value: e.name === 'CLAUDE_SECURESTORAGE_CONFIG_DIR' ? slot || undefined : env[e.name] }))
   // Claude Code reads a sign-in again only just before a request, once its 30 s read has run out:
   // until then it holds the slot it read before, whatever slot the session is on.
@@ -223,15 +244,19 @@ function world(on: On, w: World, store: Record<string, unknown>): MockClock {
   })
   // Claude in Chrome connects at its first call, as the slot the session is on then, until `/mcp reconnect`;
   // a browser answers only where that is an account a Chrome extension is signed in to.
-  const isAnswered = (chrome: NonNullable<World['chrome']>) => {
+  const answering = (chrome: NonNullable<World['chrome']>) => {
     chrome.as ??= slot
-    return chrome.extensions.includes(chrome.as)
+    return chrome.extensions.filter(x => x === chrome.as).length
   }
+  const isAnswered = (chrome: NonNullable<World['chrome']>) => answering(chrome) > 0
   on('mcp.call', (_$, e) => {
     w.chromeAsked.push(slot)
-    if (w.chrome === undefined) return { deny: `no connected MCP tool "${e.tool}" on a server named "${e.server}"` }
-    const browsers = isAnswered(w.chrome) ? [{ deviceId: 'device-1', name: 'Browser 1', osPlatform: 'macOS', isLocal: true }] : []
-    return { value: { content: [{ type: 'text', text: JSON.stringify(browsers) }], isError: false } }
+    if (w.chrome === undefined || w.chrome.isGone) return { deny: `no connected MCP tool "${e.tool}" on a server named "${e.server}"` }
+    const count = answering(w.chrome)
+    const browsers = Array.from({ length: count }, (_, i) => ({ deviceId: `device-${i + 1}`, name: `Browser ${i + 1}`, osPlatform: 'macOS', isLocal: i === 0 }))
+    // With more than one, Claude Code adds a block saying how to pick one.
+    const more = count > 1 ? [{ type: 'text', text: `${count} browsers are connected. Use select_browser to pick one.` }] : []
+    return { value: { content: [{ type: 'text', text: JSON.stringify(browsers) }, ...more], isError: false } }
   })
   on('tool.call', { tool: /^mcp__claude-in-chrome__/ }, (_$, e) => {
     const isListed = e.tool.endsWith('__list_connected_browsers')
@@ -243,18 +268,32 @@ function world(on: On, w: World, store: Record<string, unknown>): MockClock {
     if (w.chrome?.asText === true) return { result: [{ type: 'text', text: NO_BROWSER }], text: NO_BROWSER }
     return { isError: true as const, result: NO_BROWSER, text: NO_BROWSER }
   })
+  // /mcp is a panel: plugins get none of its words, only whether it ran.
   on('command.run', { command: 'mcp' }, (_$, e) => {
     w.commands.push(`/mcp ${e.args}`)
-    if (w.chrome !== undefined && e.args === 'reconnect claude-in-chrome') delete w.chrome.as
-    return { text: 'Successfully reconnected to claude-in-chrome' }
+    if (w.chrome !== undefined && e.args === 'reconnect claude-in-chrome') {
+      if (w.chrome.reconnect === 'refused') throw new Error('the session was stopped and nobody has sent input since')
+      delete w.chrome.as
+      w.chrome.isGone = w.chrome.reconnect === 'failed'
+    }
+    return {}
   })
   on('prompt.submit', (_$, e) => {
     w.submitted.push(e.text)
     return { text: e.text }
   })
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
-  on('session.id', () => ({ value: 'session-1' }))
+  on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
+  on('session.stop', (_$, e) => ({ isTurnRunning: e.isTurnRunning }))
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('classic.SessionStart', () => ({}))
+  on('session.id', () => ({ value: w.sessionId ?? 'session-1' }))
   on('session.model', () => ({ value: w.model ?? 'claude-opus-5-5' }))
+  on('session.version', () => {
+    const version = w.version ?? '2.1.346'
+    return { value: { version, base: version } }
+  })
+  on('settings.read', () => ({ value: w.settings ?? {} }))
   on('tool.check', () => ({ decision: 'allow' as const }))
   on('session.usage', () => ({ value: { startedAt: NOW, context: { window: 200_000 }, rateLimits: w.limits } }))
   on('session.measure', (_$, e) => ({ changed: e.changed }))
@@ -265,7 +304,10 @@ function world(on: On, w: World, store: Record<string, unknown>): MockClock {
     return { value: undefined }
   })
   on('ui.log', () => ({ value: undefined }))
-  on('ui.notify', () => ({ value: { isSent: true, channel: 'iterm2' } }))
+  on('ui.notify', (_$, e) => {
+    w.notified.push(e.text)
+    return { value: { isSent: true, channel: 'iterm2' } }
+  })
   on('ui.open', (_$, e) => {
     if (!w.panes.includes(e.id)) w.panes.push(e.id)
     return { value: { isPlaced: true } }
@@ -278,6 +320,7 @@ function world(on: On, w: World, store: Record<string, unknown>): MockClock {
   on('fs.write', () => ({ value: undefined }))
   on('fs.exists', (_$, e) => ({ value: posix(e.path) === '/System/Library/CoreServices/SystemVersion.plist' && w.system === 'macOS' }))
   on('fs.read', (_$, e) => {
+    if (w.manifest !== undefined && posix(e.path).endsWith('/.claude-plugin/plugin.json')) return { value: w.manifest }
     const text = w.files[posix(e.path)]
     if (text === null) return { deny: `EACCES: permission denied, open '${e.path}'` }
     return text === undefined ? { deny: `ENOENT: no such file or directory, open '${e.path}'` } : { value: text }
@@ -298,6 +341,7 @@ const fresh = (system: World['system'] = 'macOS'): World => ({
   limits: [],
   panes: [],
   toasts: [],
+  notified: [],
   env: {},
   chromeAsked: [],
   commands: [],
@@ -326,6 +370,12 @@ const PANE_PROPS = {
   scroll: { offset: 0, bodyRows: 30 },
   view: {},
 } as const
+
+/** The value picked in one of the pane's rows of presses: the one marked ●, its press keyed `<key>-<value>`. */
+async function pickedIn(drawing: { findAll: (query: { type: string }) => Promise<{ key: string | undefined; text: string }[]> }, key: string): Promise<string | undefined> {
+  const presses = await drawing.findAll({ type: 'Button' })
+  return presses.find(p => p.key?.startsWith(`${key}-`) === true && p.text.startsWith('●'))?.key?.slice(key.length + 1)
+}
 
 /** A model request, as a turn sends one: Claude Code reads the sign-in again first, once its last read has run out. */
 async function request($: Engine, clock: MockClock): Promise<void> {
@@ -384,46 +434,6 @@ test('moves to the login with room once the active one passes 90% of its 5-hour 
   expect(lineAfter).toMatchObject({ color: 'subtle' })
   expect(percent).toMatchObject({ color: roomColor(90) })
   await footer.unmount()
-})
-
-for (const resumedBy of ['SessionStart', 'the next request'] as const) test(`after a /clear, whose new session starts with no state and no session.start, the footer draws again by ${resumedBy} and the session stays where it was, at a second /clear too`, async ($, on) => {
-  const w = fresh()
-  w.keychain['Claude Code-credentials'] = blob('tok-1')
-  w.keychain[await keychainItem(SLOT2)] = blob('tok-2')
-  w.usage['tok-1'] = [92, 40]
-  w.usage['tok-2'] = [10, 30]
-  const clock = world(on, w, TWO_LOGINS)
-  on('classic.SessionStart', () => ({}))
-  on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
-  let isCleared = false
-  on('state.get', { plugin: 'account-rotator' }, (_$, e, next) => {
-    if (!isCleared || e.key !== 'view') return next(e)
-    return Promise.resolve(next(e)).then(stored => (stored.value === undefined ? stored : { value: { ...stored.value, value: undefined } }))
-  })
-  on('state.set', { plugin: 'account-rotator' }, (_$, e, next) => {
-    if (e.key === 'view') isCleared = false
-    return next(e)
-  })
-  await start($, clock)
-  expect(w.envSets).toEqual([{ name: 'CLAUDE_SECURESTORAGE_CONFIG_DIR', value: SLOT2 }])
-  for (const by of [resumedBy, 'SessionStart'] as const) {
-    await $.session.end({ reason: 'clear', sessionId: 'session-1', resume: { id: 'session-1' } })
-    isCleared = true
-    await clock.advance(60_000)
-    const cleared = await $.ui.mount({ plugin: 'account-rotator', surface: 'terminal', component: 'SessionMode', props: { modes: [] } })
-    expect(await cleared.find(GLYPHS)).toBeUndefined()
-    await cleared.unmount()
-    if (by === 'SessionStart') await $.classic.SessionStart({ source: 'clear' })
-    else {
-      await request($, clock)
-      await $.classic.SessionStart({ source: 'clear' })
-    }
-    await clock.settle()
-    const footer = await $.ui.mount({ plugin: 'account-rotator', surface: 'terminal', component: 'SessionMode', props: { modes: [] } })
-    expect((await footer.find(GLYPHS))?.text).toBe(' ⣀│⣷│  90% \n ▅│▆│  70% ')
-    await footer.unmount()
-    expect(w.envSets).toEqual([{ name: 'CLAUDE_SECURESTORAGE_CONFIG_DIR', value: SLOT2 }])
-  }
 })
 
 test('on Linux each login is read from the credentials file in its folder, the normal one\'s in ~/.claude, even with a `security` there', async ($, on) => {
@@ -667,7 +677,8 @@ test('with rotation disabled, a spent login or a turn that dies on the usage lim
   expect(w.envSets).toEqual([])
   expect(w.submitted).toEqual([])
   const pane = await $.ui.mount({ plugin: 'account-rotator', surface: 'terminal', component: 'Pane', requestId: 'claude-accounts', props: PANE_PROPS })
-  expect(await pane.find({ text: /^Rotation is disabled/ })).toBeDefined()
+  // Move to says so.
+  expect(await pickedIn(pane, 'rotate-to')).toBe('off')
   await pane.unmount()
 })
 
@@ -1406,7 +1417,7 @@ test('Connect\'s visit, made over a switch no request tested, leaves the login t
   expect(w.usageAsked.slice(-2)).toEqual(['tok-2', 'tok-1'])
 })
 
-test('an account picked with Use now, low as it is, stays an idle session\'s until a request confirms it: the rotation moves on only then', async ($, on) => {
+test('an account picked with Use now past its leave mark stays the window\'s until it hits its limit, and the pane says so; then the rotation moves on and Claude carries on', async ($, on) => {
   const { w, clock } = await threeKnown(on, [[20, 30], [95, 30], [10, 30]])
   await start($, clock)
   const pane = await mountPane($)
@@ -1415,21 +1426,131 @@ test('an account picked with Use now, low as it is, stays an idle session\'s unt
   expect(slots(w)).toEqual([SLOT2])
   await clock.advance(36_000)
   expect(w.toasts.filter(t => /^Switched to Claude account 2 .*: you picked it\.$/.test(t))).toHaveLength(1)
-  // Minutes of the minute's checks, login 2 past its mark all along: the pick stays.
-  await clock.advance(5 * 60_000)
+  // Requests go out as login 2, and their responses show it past its mark: the pick stays all the same.
+  for (const used of [95, 97, 99]) {
+    await request($, clock)
+    await $.session.measure({
+      context: { window: 200_000 },
+      rateLimits: [
+        { kind: 'five_hour', percentUsed: used, resetsAt: '2026-10-12T12:00:00Z' },
+        { kind: 'seven_day', percentUsed: 30, resetsAt: '2026-10-18T03:00:00Z' },
+      ],
+      changed: ['rateLimits'],
+    })
+    await clock.settle()
+    await clock.advance(5 * 60_000)
+  }
   expect(slots(w)).toEqual([SLOT2])
-  // The first request goes out as login 2, and its response shows it low: now the rotation moves on, as from any login.
+  await pane.redraw()
+  expect((await pane.find({ key: 'account-2' }))?.text).toMatch(/you picked it: this window stays on it until it hits its limit/)
+  // A turn that dies on login 2's limit moves on, and Claude carries on once the switch lands.
+  w.usage['tok-2'] = [100, 31]
+  await $.classic.StopFailure({ error: 'rate_limit' })
+  await clock.settle()
+  expect(slots(w)).toEqual([SLOT2, SLOT3])
+  await clock.advance(36_000)
+  expect(w.submitted).toEqual([expect.stringMatching(/Continue where you left off/)])
+  await pane.redraw()
+  expect(await pane.find({ text: /you picked it/ })).toBeUndefined()
+  await pane.unmount()
+})
+
+test('an account picked with Use now with room left is the rotation\'s again once it runs low: only a pick past the mark stays', async ($, on) => {
+  const { w, clock } = await threeKnown(on, [[20, 30], [50, 30], [10, 30]])
+  await start($, clock)
+  const pane = await mountPane($)
+  await pane.press({ key: 'use-2' })
+  await clock.settle()
+  await clock.advance(36_000)
   await request($, clock)
   await $.session.measure({
     context: { window: 200_000 },
     rateLimits: [
-      { kind: 'five_hour', percentUsed: 95, resetsAt: '2026-10-12T12:00:00Z' },
+      { kind: 'five_hour', percentUsed: 92, resetsAt: '2026-10-12T12:00:00Z' },
       { kind: 'seven_day', percentUsed: 30, resetsAt: '2026-10-18T03:00:00Z' },
     ],
     changed: ['rateLimits'],
   })
   await clock.settle()
   expect(slots(w)).toEqual([SLOT2, SLOT3])
+  await pane.unmount()
+})
+
+test('with every account past its leave mark the window stays until its own runs out, then a turn that dies on the limit moves to the one with the most left, and Claude carries on', async ($, on) => {
+  // Each past a mark: 1 and 3 their 5-hour window, 2 its week, with 0.5% of it left.
+  const { w, clock } = await threeKnown(on, [[93, 40], [30, 99.5], [96, 50]])
+  await start($, clock)
+  await clock.advance(36_000)
+  expect(slots(w)).toEqual([])
+  const band = await mountBand($)
+  expect((await band.find({ text: /^Every Claude account is near its limit/ }))?.text).toBeDefined()
+  await band.unmount()
+  // Login 1 runs out: the session moves to login 3, with 4% before its limit, not to 2, with half a percent of its week.
+  w.usage['tok-1'] = [100, 41]
+  await $.classic.StopFailure({ error: 'rate_limit' })
+  await clock.settle()
+  expect(slots(w)).toEqual([SLOT3])
+  await clock.advance(36_000)
+  expect(w.submitted).toEqual([expect.stringMatching(/Continue where you left off/)])
+  // Past its mark on login 3 as well, it doesn't swing on to 2 before login 3 runs out too.
+  await clock.advance(10 * 60_000)
+  expect(slots(w)).toEqual([SLOT3])
+  // Login 3 runs out: login 2's last half percent is next. Its week is the window marked full when it runs out in turn.
+  w.usage['tok-3'] = [100, 51]
+  await $.classic.StopFailure({ error: 'rate_limit' })
+  await clock.settle()
+  expect(slots(w)).toEqual([SLOT3, SLOT2])
+})
+
+test('Rotate now on an account past its mark, every other one past its own, moves to the one with the most left before its limit', async ($, on) => {
+  const { w, clock } = await threeKnown(on, [[93, 40], [30, 99.5], [96, 50]])
+  await start($, clock)
+  const pane = await mountPane($)
+  await pane.press({ key: 'rotate' })
+  await clock.settle()
+  expect(slots(w)).toEqual([SLOT3])
+  await pane.unmount()
+})
+
+test('the pane picks when the rotation leaves an account, for every session: a week mark this account is past moves it at once', async ($, on) => {
+  const shared: Record<string, unknown> = {}
+  const { w, clock } = await threeKnown(on, [[20, 97], [10, 30], [30, 40]], world => (world.shared = shared))
+  await start($, clock)
+  await clock.advance(36_000)
+  // By default a week is left with 1% left: 3% left is room to use.
+  expect(slots(w)).toEqual([])
+  const pane = await mountPane($)
+  expect((await pane.findAll({ type: 'Button' })).filter(b => b.key?.startsWith('leave-session-')).map(b => b.text)).toEqual(['● 10%', '○ 5%', '○ 1%'])
+  expect(await pickedIn(pane, 'leave-session')).toBe('10')
+  expect(await pickedIn(pane, 'leave-week')).toBe('1')
+  await pane.press({ key: 'leave-week-5' })
+  await clock.settle()
+  expect(shared['leave-at']).toEqual({ session: 10, week: 5 })
+  expect(slots(w)).toEqual([SLOT2])
+  await clock.advance(36_000)
+  expect(w.toasts.filter(t => /^Switched to Claude account 2 .*: account 1 has 3% of its week left\.$/.test(t))).toHaveLength(1)
+  await pane.redraw()
+  expect(await pickedIn(pane, 'leave-week')).toBe('5')
+  await pane.press({ key: 'leave-session-1' })
+  await clock.settle()
+  expect(shared['leave-at']).toEqual({ session: 1, week: 5 })
+  await pane.unmount()
+})
+
+test('a stored leave mark that is none of the choices is the default\'s', async ($, on) => {
+  const { clock } = await threeKnown(on, [[20, 30], [10, 30], [30, 40]], w => (w.shared = { 'leave-at': { session: 50, week: 'all' } }))
+  await start($, clock)
+  const pane = await mountPane($)
+  expect(await pickedIn(pane, 'leave-session')).toBe('10')
+  expect(await pickedIn(pane, 'leave-week')).toBe('1')
+  await pane.unmount()
+})
+
+test('the pane ends with the mod\'s version, as its manifest states it', async ($, on) => {
+  const { clock } = await threeKnown(on, [[20, 30], [10, 30], [30, 40]], w => (w.manifest = JSON.stringify({ name: 'account-rotator', version: '9.8.7' })))
+  await start($, clock)
+  const pane = await mountPane($)
+  expect((await pane.find({ key: 'version' }))?.text).toBe('account-rotator 9.8.7')
   await pane.unmount()
 })
 
@@ -1686,11 +1807,11 @@ test('with next in list picked, Rotate now moves to the login after the one in u
   const clock = world(on, w, three)
   await start($, clock)
   const pane = await $.ui.mount({ plugin: 'account-rotator', surface: 'terminal', component: 'Pane', requestId: 'claude-accounts', props: PANE_PROPS })
-  expect(await pane.find({ text: /moves to the account whose 5-hour window resets soonest/ })).toBeDefined()
+  expect(await pickedIn(pane, 'rotate-to')).toBe('reset')
   await pane.press({ key: 'rotate-to-order' })
   await clock.settle()
   await pane.redraw()
-  expect(await pane.find({ text: /moves to the next account in the list with room/ })).toBeDefined()
+  expect(await pickedIn(pane, 'rotate-to')).toBe('order')
   await pane.press({ key: 'rotate' })
   await clock.settle()
   expect(w.envSets).toEqual([{ name: 'CLAUDE_SECURESTORAGE_CONFIG_DIR', value: SLOT2 }])
@@ -1916,7 +2037,7 @@ test('a /login in a session on login 3 as its own account again, as a new token 
   await pane.unmount()
 })
 
-test('the pane names Claude Code\'s own login, where new sessions start, and its plan; on another login it says /login there signs that one in', async ($, on) => {
+test('for a personal login the pane draws no prose above the accounts: On startup names Claude Code\'s login by its number, on any account', async ($, on) => {
   const w = fresh()
   w.keychain['Claude Code-credentials'] = blob('tok-1')
   w.keychain[await keychainItem(SLOT2)] = blob('tok-2', NOW + 6 * HOUR, 'team')
@@ -1926,11 +2047,16 @@ test('the pane names Claude Code\'s own login, where new sessions start, and its
   const clock = world(on, w, TWO_LOGINS)
   await start($, clock)
   const pane = await $.ui.mount({ plugin: 'account-rotator', surface: 'terminal', component: 'Pane', requestId: 'claude-accounts', props: PANE_PROPS })
-  expect(await pane.find({ type: 'Text', text: "Claude Code's login: account 1 (one@example.com), personal Max. New sessions start on it." })).toBeDefined()
+  expect((await pane.findAll({ type: 'Button' })).filter(b => b.key?.startsWith('start-on-')).map(b => b.text)).toEqual([
+    "● stay on Claude Code's login, account 1",
+    '○ move to an account with a fresh session',
+  ])
+  expect(await pane.find({ type: 'Text', text: /^Claude Code's login|New sessions start|Once the account in use/ })).toBeUndefined()
   await pane.press({ key: 'rotate' })
   await clock.settle()
   await pane.redraw()
-  expect(await pane.find({ type: 'Text', text: /^Claude Code's login: account 1 \(one@example\.com\), personal Max\. New sessions start on it\. \/login in this session signs in account 2 instead\.$/ })).toBeDefined()
+  expect(await pickedIn(pane, 'start-on')).toBe('login')
+  expect(await pane.find({ type: 'Text', text: /^Claude Code's login|\/login in this session/ })).toBeUndefined()
   await pane.unmount()
 })
 
@@ -1942,7 +2068,7 @@ test('a Team seat as Claude Code\'s own login is told in the pane: new sessions 
   const clock = world(on, w, TWO_LOGINS)
   await start($, clock)
   const pane = await $.ui.mount({ plugin: 'account-rotator', surface: 'terminal', component: 'Pane', requestId: 'claude-accounts', props: PANE_PROPS })
-  const line = await pane.find({ type: 'Text', text: /^Claude Code's login: account 1 \(one@example\.com\), a Team seat\. New sessions start on it, and can't switch accounts: / })
+  const line = await pane.find({ type: 'Text', text: /^Claude Code's login, account 1, is a Team seat: new sessions start on it and can't switch accounts\. \/login with your personal / })
   expect(line?.props).toMatchObject({ color: 'warning' })
   await pane.unmount()
 })
@@ -1965,7 +2091,7 @@ test('a /login on Claude Code\'s login that signs in a Team seat on the list lea
   expect(w.toasts.filter(t => /^Claude account 1 \(one@example.com · Org\) needs a sign-in \(signed in as account 2 now\)/.test(t))).toHaveLength(1)
   expect(w.envSets).toEqual([{ name: 'CLAUDE_SECURESTORAGE_CONFIG_DIR', value: SLOT2 }])
   const pane = await $.ui.mount({ plugin: 'account-rotator', surface: 'terminal', component: 'Pane', requestId: 'claude-accounts', props: PANE_PROPS })
-  const line = await pane.find({ type: 'Text', text: /^Claude Code's login: account 1 \(two@example\.com\), a Team seat\. New sessions start on it, and can't switch accounts: .* \/login in this session signs in account 2 instead\.$/ })
+  const line = await pane.find({ type: 'Text', text: /^Claude Code's login, account 1, is a Team seat: new sessions start on it and can't switch accounts\./ })
   expect(line?.props).toMatchObject({ color: 'warning' })
   await pane.unmount()
 })
@@ -1976,7 +2102,7 @@ test('a view kept from the code before a hot reload, which lacks what this code 
   w.usage['tok-1'] = [20, 30]
   w.owners = { 'tok-1': 'one@example.com' }
   const clock = world(on, w, TWO_LOGINS)
-  // A hot reload keeps the view as the version before this one wrote it, with no `holders`: the first read finds that.
+  // A hot reload keeps the view as the version before this one wrote it, with no `holders` or `leaveAt`: the first read finds that.
   const before ={ accounts: TWO_LOGINS.accounts, readings: {}, health: {}, activeId: '1', footer: DEFAULT_FOOTER, rotateTo: 'reset', hasFontBlocks: false }
   let isKept = false
   on('state.get', async (_$, e, next) => {
@@ -1987,7 +2113,8 @@ test('a view kept from the code before a hot reload, which lacks what this code 
   })
   await start($, clock)
   const pane = await $.ui.mount({ plugin: 'account-rotator', surface: 'terminal', component: 'Pane', requestId: 'claude-accounts', props: PANE_PROPS })
-  expect(await pane.find({ type: 'Text', text: "Claude Code's login: account 1 (one@example.com), personal Max. New sessions start on it." })).toBeDefined()
+  expect(await pickedIn(pane, 'start-on')).toBe('login')
+  expect(await pickedIn(pane, 'leave-week')).toBe('1')
   await pane.unmount()
 })
 
@@ -1999,6 +2126,20 @@ const BAND_PROPS = { hasSurvey: false, isCollapsed: false, isWorking: false, max
  */
 const browse = ($: Engine, tool: string, args: Record<string, unknown> = {}) =>
   $.tool.call({ tool: `mcp__claude-in-chrome__${tool}`, ...args } as unknown as ToolCallArgs)
+
+/** Logins 1 and 2 signed in, both with room. */
+async function bothRoomy(w: World): Promise<void> {
+  w.keychain['Claude Code-credentials'] = blob('tok-1')
+  w.keychain[await keychainItem(SLOT2)] = blob('tok-2')
+  w.usage['tok-1'] = [20, 30]
+  w.usage['tok-2'] = [10, 30]
+}
+
+/** What Claude reads of a browser call the mod held back: Claude Code's refusal, then the mod's words. */
+const refusal = (called: { text?: string; isError?: boolean }) =>
+  called.isError === true ? called.text?.replace(/^Permission to use \S+ denied by plugin account-rotator: /, '') : undefined
+
+const HELD_AS_TWO = /^The account-rotator mod is connecting Claude in Chrome as Claude account 2 \(two@example\.com\).* End your turn now/
 
 /** Login 1 spent and login 2 with room, both signed in. */
 async function spentOne(w: World): Promise<void> {
@@ -2228,6 +2369,9 @@ test('as a session opens it visits the extension\'s account, which has room, to 
   const visiting = await mountPane($)
   expect(await visiting.find({ type: 'Text', text: '◌ Connecting Chrome…' })).toBeDefined()
   expect(await visiting.find({ type: 'Text', text: '● in use' })).toBeUndefined()
+  // A move now would have Connect ask as another account, and its way back undo the move: none is offered.
+  expect(await visiting.find({ key: 'use-1' })).toBeUndefined()
+  expect(await visiting.find({ key: 'rotate' })).toBeUndefined()
   await visiting.unmount()
   // The footer's mark on login 2 blinks while the visit's sign-in is not yet seen in use.
   const footer = await $.ui.mount({ plugin: 'account-rotator', surface: 'terminal', component: 'SessionMode', props: { modes: [] } })
@@ -2237,9 +2381,11 @@ test('as a session opens it visits the extension\'s account, which has room, to 
   lines.push((await footer.find(GLYPHS))?.text.split('\n')[0])
   expect(lines.sort()).toEqual([' ⣷ ⣦   60% ', ' ⣷│⣦│  60% '])
   await footer.unmount()
-  const held = await $.tool.check({ tool: 'mcp__claude-in-chrome__navigate', input: { url: 'https://example.com' } })
-  expect(held.decision).toBe('deny')
-  expect(held.reason).toMatch(/^The account-rotator mod is connecting Claude in Chrome as Claude account 2 \(two@example\.com\).* End your turn now/)
+  expect(refusal(await browse($, 'navigate', { url: 'https://example.com' }))).toMatch(HELD_AS_TWO)
+  // Asked by a plugin, not Claude: refused, with nothing to wait for.
+  const asked = await $.tool.check({ tool: 'mcp__claude-in-chrome__navigate', input: { url: 'https://example.com' } })
+  expect(asked.decision).toBe('deny')
+  expect(asked.reason).toBe("Claude in Chrome isn't connected as Claude account 2 (two@example.com) yet: the account-rotator mod is connecting it now, in under a minute.")
   await clock.advance(36_000)
   // A first connection, nothing to reconnect; then back on login 1, which has room. No switch was told: the visit is the band's.
   expect(w.chromeAsked).toEqual([SLOT2])
@@ -2254,7 +2400,7 @@ test('as a session opens it visits the extension\'s account, which has room, to 
   expect((await browse($, 'navigate', { url: 'https://example.com' })).isError).toBeUndefined()
 })
 
-test('as a session opens it leaves a spent extension account be; the first browser call that finds no browser connects there, comes back, and tells Claude to carry on', async ($, on) => {
+test('as a session opens it leaves a spent extension account be; the first browser call waits while the mod connects there, comes back, and tells Claude to carry on', async ($, on) => {
   const w = fresh()
   w.chrome = { extensions: [SLOT2] }
   await spentTwo(w)
@@ -2265,14 +2411,14 @@ test('as a session opens it leaves a spent extension account be; the first brows
   // A prompt sent now goes out as login 1, which has room: the window stays there.
   expect(slots(w)).toEqual([])
   expect(w.chromeAsked).toEqual([])
-  // Claude in Chrome connects as login 1, which no extension answers: the mod visits login 2 now.
+  // A call now would connect Claude in Chrome as login 1: it waits, and the mod visits login 2.
   const called = await browse($, 'navigate', { url: 'https://example.com' })
-  expect(called.isError).toBe(true)
-  expect(called.context?.[0]).toMatch(/^Claude in Chrome connected as Claude account 1 \(one@example\.com\) and found no browser\. The account-rotator mod is now connecting it as Claude account 2 \(two@example\.com\)/)
+  expect(refusal(called)).toMatch(HELD_AS_TWO)
   await clock.settle()
   expect(slots(w)).toEqual([SLOT2])
   await clock.advance(36_000)
-  expect(w.commands).toEqual(['/mcp reconnect claude-in-chrome'])
+  // A first connection: nothing to reconnect.
+  expect(w.commands).toEqual([])
   expect(w.chromeAsked).toEqual([SLOT2])
   expect(slots(w)).toEqual([SLOT2, ''])
   await clock.advance(36_000)
@@ -2280,7 +2426,7 @@ test('as a session opens it leaves a spent extension account be; the first brows
   expect((await browse($, 'navigate', { url: 'https://example.com' })).isError).toBeUndefined()
 })
 
-test('as a session opens it leaves be an extension account no browser answered as last time, while one did as another', async ($, on) => {
+test('as a session opens it leaves be an extension account no browser answered as last time, while one did as another; the first browser call still uses only the account picked, and finding none there, has Claude ask the person', async ($, on) => {
   const w = fresh()
   w.chrome = { extensions: [''] }
   w.keychain['Claude Code-credentials'] = blob('tok-1')
@@ -2292,10 +2438,20 @@ test('as a session opens it leaves be an extension account no browser answered a
   await clock.advance(36_000)
   expect(slots(w)).toEqual([])
   expect(w.chromeAsked).toEqual([])
-  // The extension answers as login 1, the one in use: the first browser call just works.
-  expect((await browse($, 'tabs_context_mcp')).isError).toBeUndefined()
+  // A Chrome answers as login 1, the one in use, but login 2 is the one picked: the call waits while the mod tries there.
+  expect(refusal(await browse($, 'tabs_context_mcp'))).toMatch(HELD_AS_TWO)
   await clock.settle()
-  expect(slots(w)).toEqual([])
+  await clock.advance(36_000)
+  expect(w.chromeAsked).toEqual([SLOT2])
+  expect(w.toasts).toContain(
+    'No Chrome extension answers as Claude account 2 (two@example.com). Open Chrome and check its Claude extension is signed in with that email; if it is, restart Chrome.',
+  )
+  expect(slots(w)).toEqual([SLOT2, ''])
+  await clock.advance(36_000)
+  expect(w.submitted).toEqual([])
+  // Connected as login 2 with no browser there: Claude asks the person, who can pick login 1's Chrome instead.
+  const called = await browse($, 'tabs_context_mcp')
+  expect(called.context?.[0]).toMatch(/^No Chrome extension answers as Claude account 2 \(two@example\.com\).*If it is another account, they press Use for Chrome or Try to connect next to it/)
 })
 
 test('a turn that hits the usage limit while the session visits an extension account it didn\'t know was spent carries on once it is back', async ($, on) => {
@@ -2353,18 +2509,20 @@ test('when the connection drops and comes back as the account in use, the next b
   expect(w.toasts.filter(t => /Something went wrong/.test(t))).toEqual([])
 })
 
-test('a session Claude Code stops from switching, on another account than the extension\'s, can\'t connect Claude in Chrome: Claude and the band give the command that brings the conversation back connected', async ($, on) => {
+test('a session Claude Code stops from switching, on another account than the extension\'s, can\'t connect Claude in Chrome: its browser calls are refused, and Claude and the band give the command that brings the conversation back connected', async ($, on) => {
   const w = fresh()
-  w.chrome = { extensions: [''] }
+  // A Chrome answers as login 2 too: not the one picked, so Claude doesn't use it.
+  w.chrome = { extensions: ['', SLOT2] }
   w.env.CLAUDE_SECURESTORAGE_CONFIG_DIR = SLOT2
   w.refuseEnv = true
   await spentOne(w)
-  const clock = world(on, w, { ...TWO_LOGINS, 'chrome-account': '1' })
+  const clock = world(on, w, { ...TWO_LOGINS, 'chrome-account': '1', 'chrome-accounts': ['1'] })
   await start($, clock)
   const called = await browse($, 'tabs_context_mcp')
-  expect(called.context?.[0]).toMatch(
+  expect(called.text).toMatch(
     /Tell the user that to use Chrome, they quit Claude Code \(in a background session, with \/stop: \/exit only detaches\) and run `claude --resume session-1` in a terminal/,
   )
+  expect(w.chrome.as).toBeUndefined()
   const band = await mountBand($)
   expect(
     await band.find({
@@ -2376,12 +2534,31 @@ test('a session Claude Code stops from switching, on another account than the ex
   await band.unmount()
   expect(w.envSets).toEqual([])
   expect(w.commands).toEqual([])
-  // Connected after all, the box says why the accounts behind Other accounts can't be tried here.
-  await clock.advance(61_000)
-  w.chrome.as = ''
+  // The box says so too, and offers no press on the extension's account.
+  const pane = await mountPane($)
+  expect(await pane.find({ key: 'chrome-row-1' })).toBeDefined()
+  expect(await pane.find({ key: 'chrome-use-1' })).toBeUndefined()
+  expect(
+    await pane.find({
+      type: 'Text',
+      text: "⚠ This window can't switch to account 1 (one@example.com). Quit (in a background session, /stop: /exit only detaches), then run: claude --resume session-1",
+    }),
+  ).toBeDefined()
+  await pane.unmount()
+})
+
+test('a session Claude Code stops from switching, on the extension\'s account, uses Chrome there, and its box says why the other accounts can\'t be tried here', async ($, on) => {
+  const w = fresh()
+  w.chrome = { extensions: ['', SLOT2] }
+  w.env.CLAUDE_SECURESTORAGE_CONFIG_DIR = SLOT2
+  w.refuseEnv = true
+  await bothRoomy(w)
+  const clock = world(on, w, { ...TWO_LOGINS, 'chrome-account': '2', 'chrome-accounts': ['2'] })
+  await start($, clock)
+  expect(w.chromeAsked).toEqual([SLOT2])
   expect((await browse($, 'tabs_context_mcp')).isError).toBeUndefined()
   const pane = await mountPane($)
-  expect(await pane.find({ key: 'chrome-use-2' })).toBeUndefined()
+  expect((await pane.find({ key: 'chrome-row-2' }))?.text).toMatch(/● in use$/)
   await pane.press({ key: 'chrome-others' })
   await clock.settle()
   await pane.redraw()
@@ -2604,9 +2781,316 @@ test('list_connected_browsers listing none counts as a dropped connection, and h
   expect((await browse($, 'list_connected_browsers')).context).toBeUndefined()
 })
 
+test('a window on another account than the extension\'s holds its first browser call, though a Chrome answers there, connects Claude in Chrome as the extension\'s account, and tells Claude to carry on', async ($, on) => {
+  const w = fresh()
+  // Two Chrome profiles: one signed in to each account.
+  w.chrome = { extensions: ['', SLOT2] }
+  await bothRoomy(w)
+  // No browser answered as login 2 last time: the window doesn't visit it as it opens.
+  const clock = world(on, w, { ...TWO_LOGINS, 'chrome-account': '2', 'chrome-accounts': ['1'] })
+  await start($, clock)
+  await clock.advance(36_000)
+  expect(w.chromeAsked).toEqual([])
+  const called = await browse($, 'navigate', { url: 'https://example.com' })
+  expect(refusal(called)).toMatch(HELD_AS_TWO)
+  await clock.settle()
+  expect(slots(w)).toEqual([SLOT2])
+  await clock.advance(36_000)
+  // A first connection, made as login 2: login 1's Chrome was never reached.
+  expect(w.chromeAsked).toEqual([SLOT2])
+  expect(w.chrome.as).toBe(SLOT2)
+  expect(w.commands).toEqual([])
+  expect(slots(w)).toEqual([SLOT2, ''])
+  await clock.advance(36_000)
+  expect(w.submitted).toEqual(['Claude in Chrome is connected as Claude account 2 (two@example.com). Continue where you left off.'])
+  const after = await browse($, 'navigate', { url: 'https://example.com' })
+  expect(after.isError).toBeUndefined()
+})
+
+test('a browser call made as a window opens waits for the window\'s own Connect, which still ends on the account the session starts on', async ($, on) => {
+  const { w, store } = await threeLogins({ '1': [30, 40, LATER_WEEK], '2': [20, 30, LATER_WEEK], '3': [0, 20, SOON] })
+  w.chrome = { extensions: ['', SLOT2] }
+  const clock = world(on, w, { ...store, 'start-on': 'fresh', 'chrome-account': '2', 'chrome-accounts': ['1', '2'] })
+  // Claude's first browser call comes while the window still checks its accounts.
+  const opening = $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  const called = await browse($, 'navigate', { url: 'https://example.com' })
+  await opening
+  await clock.settle()
+  expect(refusal(called)).toMatch(HELD_AS_TWO)
+  expect(slots(w)).toEqual([SLOT2])
+  await clock.advance(36_000)
+  await clock.advance(36_000)
+  expect(w.chromeAsked).toEqual([SLOT2])
+  expect(slots(w)).toEqual([SLOT2, SLOT3])
+  expect(w.submitted).toEqual(['Claude in Chrome is connected as Claude account 2 (two@example.com). Continue where you left off.'])
+})
+
+test('a reconnect Claude Code doesn\'t run, as after Esc, claims no account: Claude in Chrome stays unclaimed, nothing tells Claude to carry on, and the next browser call connects it', async ($, on) => {
+  const w = fresh()
+  w.shared = {}
+  w.chrome = { extensions: ['', SLOT2] }
+  await bothRoomy(w)
+  const clock = world(on, w, { ...TWO_LOGINS, 'chrome-account': '1', 'chrome-accounts': ['1', '2'] })
+  await start($, clock)
+  // As it opened: connected on login 1, where the session is.
+  expect(w.chromeAsked).toEqual([''])
+  const pane = await mountPane($)
+  w.chrome.reconnect = 'refused'
+  await pane.press({ key: 'chrome-use-2' })
+  await clock.settle()
+  expect(slots(w)).toEqual([SLOT2])
+  // While it is tried, a browser call is told the account being tried.
+  expect(refusal(await browse($, 'navigate'))).toMatch(HELD_AS_TWO)
+  await clock.advance(36_000)
+  // Claude Code refused the reconnect: nothing was asked over the connection before, and nothing claimed.
+  expect(w.commands).toEqual(['/mcp reconnect claude-in-chrome'])
+  expect(w.chromeAsked).toEqual([''])
+  expect(w.toasts.filter(t => /is connected as/.test(t))).toEqual([])
+  expect(w.toasts).toContain(
+    "Claude in Chrome didn't connect as Claude account 2 (two@example.com): Claude Code didn't run its reconnect, as after you press Esc. Try again.",
+  )
+  expect(slots(w)).toEqual([SLOT2, ''])
+  await clock.advance(36_000)
+  expect(w.submitted).toEqual([])
+  await clock.advance(61_000)
+  await pane.redraw()
+  expect((await pane.find({ key: 'chrome-row-1' }))?.text).not.toMatch(/in use/)
+  expect((await pane.find({ key: 'chrome-row-2' }))?.text).not.toMatch(/in use/)
+  await pane.unmount()
+  // Login 1 is still the extension's account, in every session.
+  expect(w.shared['chrome-account']).toBe('1')
+  // The person sends a message, and Claude's next browser call is held while Claude in Chrome connects as login 1 again.
+  w.chrome.reconnect = undefined
+  const called = await browse($, 'navigate', { url: 'https://example.com' })
+  expect(refusal(called)).toMatch(/^The account-rotator mod is connecting Claude in Chrome as Claude account 1 \(one@example\.com\)/)
+  await clock.settle()
+  await clock.advance(36_000)
+  expect(w.commands).toEqual(['/mcp reconnect claude-in-chrome', '/mcp reconnect claude-in-chrome'])
+  expect(w.chromeAsked).toEqual(['', ''])
+  expect(w.submitted).toEqual(['Claude in Chrome is connected as Claude account 1 (one@example.com). Continue where you left off.'])
+})
+
+test('a reconnect that runs and fails says so and tells Claude nothing; Claude in Chrome is tried once more in the turn, then Claude asks the person, and the next turn tries again', async ($, on) => {
+  const w = fresh()
+  w.chrome = { extensions: [''] }
+  await bothRoomy(w)
+  const clock = world(on, w, { ...TWO_LOGINS, 'chrome-account': '1', 'chrome-accounts': ['1'] })
+  await start($, clock)
+  expect(w.chromeAsked).toEqual([''])
+  // Chrome closes, and its connection with it; the reconnect that follows fails.
+  w.chrome.extensions = []
+  w.chrome.reconnect = 'failed'
+  const first = await browse($, 'navigate')
+  expect(first.context?.[0]).toMatch(/The account-rotator mod is now reconnecting it/)
+  await clock.settle()
+  await clock.advance(36_000)
+  expect(w.commands).toHaveLength(1)
+  expect(w.toasts).toContain("Claude in Chrome didn't answer as Claude account 1 (one@example.com). Press Connect to try again.")
+  expect(w.toasts.filter(t => /is connected as/.test(t))).toEqual([])
+  await clock.advance(36_000)
+  expect(w.submitted).toEqual([])
+  const pane = await mountPane($)
+  expect((await pane.find({ key: 'chrome-row-1' }))?.text).not.toMatch(/in use/)
+  await pane.unmount()
+  // Not known to be connected as login 1 now: the next call is held, and Connect runs once more.
+  const second = await browse($, 'navigate')
+  expect(refusal(second)).toMatch(/^The account-rotator mod is connecting Claude in Chrome as Claude account 1/)
+  await clock.settle()
+  await clock.advance(36_000)
+  expect(w.commands).toHaveLength(2)
+  // Within the same turn, no third visit: Claude asks the person, and the band offers Connect.
+  const third = await browse($, 'navigate')
+  expect(refusal(third)).toMatch(/^Claude in Chrome isn't connected as Claude account 1 \(one@example\.com\).*Ask the user to press Connect above the prompt/)
+  await clock.settle()
+  await clock.advance(36_000)
+  expect(w.commands).toHaveLength(2)
+  const band = await mountBand($)
+  expect(await band.find({ key: 'chrome-connect-band' })).toBeDefined()
+  await band.unmount()
+  // A turn the mod's own prompt starts is no new try: nobody is at the session to see it fail again.
+  await $.turn.start({ text: CONTINUE, turnId: 'turn-continue' })
+  expect(refusal(await browse($, 'navigate'))).toMatch(/^Claude in Chrome isn't connected as Claude account 1/)
+  await clock.settle()
+  await clock.advance(36_000)
+  expect(w.commands).toHaveLength(2)
+  // A new turn of the person's tries again.
+  w.chrome.extensions = ['']
+  w.chrome.reconnect = undefined
+  await $.turn.start({ text: 'try now', turnId: 'turn-2' })
+  const fourth = await browse($, 'navigate')
+  expect(refusal(fourth)).toMatch(/^The account-rotator mod is connecting Claude in Chrome as Claude account 1/)
+  await clock.settle()
+  await clock.advance(36_000)
+  expect(w.commands).toHaveLength(3)
+  expect(w.toasts).toContain('Claude in Chrome is connected as Claude account 1 (one@example.com).')
+})
+
+test('a Stop leaves no stopped turn to carry on: a Connect that lands after it says so in a toast, and tells Claude nothing', async ($, on) => {
+  const w = fresh()
+  w.chrome = { extensions: [''] }
+  w.env.CLAUDE_SECURESTORAGE_CONFIG_DIR = SLOT2
+  await spentOne(w)
+  const clock = world(on, w, { ...TWO_LOGINS, 'chrome-account': '1' })
+  await start($, clock)
+  await clock.advance(72_000)
+  expect(slots(w)).toEqual(['', SLOT2])
+  w.chrome.as = SLOT2
+  await browse($, 'navigate')
+  await clock.settle()
+  await $.session.stop({ isTurnRunning: true })
+  await clock.advance(36_000)
+  expect(w.toasts).toContain('Claude in Chrome is connected as Claude account 1 (one@example.com).')
+  await clock.advance(36_000)
+  expect(w.submitted).toEqual([])
+})
+
+test('two Chromes signed in to the extension\'s account answer as one connection: Claude in Chrome is connected, not failed', async ($, on) => {
+  const w = fresh()
+  w.chrome = { extensions: ['', ''] }
+  await bothRoomy(w)
+  const clock = world(on, w, { ...TWO_LOGINS, 'chrome-account': '1', 'chrome-accounts': ['1'] })
+  await start($, clock)
+  expect(w.chromeAsked).toEqual([''])
+  await clock.advance(61_000)
+  const pane = await mountPane($)
+  expect((await pane.find({ key: 'chrome-row-1' }))?.text).toMatch(/● in use$/)
+  await pane.unmount()
+})
+
+test('a browser call whose Chrome account needs a sign-in is refused with what to do, and the window doesn\'t visit an account it can\'t use', async ($, on) => {
+  const w = fresh()
+  w.chrome = { extensions: ['', SLOT2] }
+  w.keychain['Claude Code-credentials'] = blob('tok-1')
+  w.usage['tok-1'] = [20, 30]
+  const clock = world(on, w, { ...TWO_LOGINS, 'chrome-account': '2', 'chrome-accounts': ['2'], 'health:2': { kind: 'login-needed', why: 'signed out' } })
+  await start($, clock)
+  await clock.advance(36_000)
+  expect(slots(w)).toEqual([])
+  const called = await browse($, 'navigate')
+  expect(refusal(called)).toMatch(/^Claude in Chrome connects only as Claude account 2 \(two@example\.com\).* needs a sign-in first\. Ask the user to press Sign in above the prompt/)
+  await clock.settle()
+  await clock.advance(36_000)
+  expect(slots(w)).toEqual([])
+  expect(w.chromeAsked).toEqual([])
+  const band = await mountBand($)
+  expect(await band.find({ key: 'sign-in-all' })).toBeDefined()
+  await band.unmount()
+  const pane = await mountPane($)
+  expect(
+    await pane.find({ type: 'Text', text: '⚠ Chrome connects only as account 2 (two@example.com), which needs a sign-in: press Sign in above the prompt.' }),
+  ).toBeDefined()
+  await pane.unmount()
+})
+
+test('a browser call held for the window\'s opening Connect, which finds no browser, isn\'t left waiting unsaid: a toast and the line above the prompt say why', async ($, on) => {
+  const { w, store } = await threeLogins({ '1': [30, 40, LATER_WEEK], '2': [20, 30, LATER_WEEK], '3': [0, 20, SOON] })
+  w.chrome = { extensions: [''] }
+  const clock = world(on, w, { ...store, 'start-on': 'fresh', 'chrome-account': '2', 'chrome-accounts': ['2'] })
+  const opening = $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  const called = await browse($, 'navigate')
+  await opening
+  await clock.settle()
+  expect(refusal(called)).toMatch(HELD_AS_TWO)
+  await clock.advance(36_000)
+  await clock.advance(36_000)
+  expect(w.chromeAsked).toEqual([SLOT2])
+  const none = 'No Chrome extension answers as Claude account 2 (two@example.com). Open Chrome and check its Claude extension is signed in with that email; if it is, restart Chrome.'
+  expect(w.toasts).toContain(none)
+  expect(w.submitted).toEqual([])
+  const band = await mountBand($)
+  expect(
+    await band.find({ type: 'Text', text: '⚠ No Chrome extension answers as account 2 (two@example.com). Open Chrome and check its Claude extension is signed in with that email; if it is, restart Chrome.' }),
+  ).toBeDefined()
+  await band.unmount()
+})
+
+test('browser calls Claude makes together all wait for one Connect', async ($, on) => {
+  const w = fresh()
+  w.chrome = { extensions: ['', SLOT2] }
+  await bothRoomy(w)
+  const clock = world(on, w, { ...TWO_LOGINS, 'chrome-account': '2', 'chrome-accounts': ['1'] })
+  await start($, clock)
+  await clock.advance(36_000)
+  const [first, second] = await Promise.all([browse($, 'tabs_context_mcp'), browse($, 'navigate', { url: 'https://example.com' })])
+  expect(refusal(first)).toMatch(HELD_AS_TWO)
+  expect(refusal(second)).toMatch(HELD_AS_TWO)
+  await clock.settle()
+  await clock.advance(36_000)
+  expect(slots(w)).toEqual([SLOT2, ''])
+  expect(w.chromeAsked).toEqual([SLOT2])
+  await clock.advance(36_000)
+  expect(w.submitted).toEqual(['Claude in Chrome is connected as Claude account 2 (two@example.com). Continue where you left off.'])
+})
+
+test('a subagent\'s browser call waits too, told to try again in a minute: the message once it\'s connected would reach the main loop, not it', async ($, on) => {
+  const w = fresh()
+  w.chrome = { extensions: ['', SLOT2] }
+  await bothRoomy(w)
+  const clock = world(on, w, { ...TWO_LOGINS, 'chrome-account': '2', 'chrome-accounts': ['1'] })
+  await start($, clock)
+  await clock.advance(36_000)
+  const called = await browse($, 'navigate', { agentId: 'agent-1' })
+  expect(refusal(called)).toMatch(/^The account-rotator mod is connecting Claude in Chrome as Claude account 2 \(two@example\.com\).* Wait a minute, then make the browser call again\.$/)
+  await clock.settle()
+  await clock.advance(72_000)
+  expect(w.chromeAsked).toEqual([SLOT2])
+  expect(w.submitted).toEqual([])
+  expect((await browse($, 'navigate', { agentId: 'agent-1' })).isError).toBeUndefined()
+})
+
+test('a plugin asking about a browser call in a window not connected as the extension\'s account is told so, and starts no visit', async ($, on) => {
+  const w = fresh()
+  w.chrome = { extensions: ['', SLOT2] }
+  await bothRoomy(w)
+  const clock = world(on, w, { ...TWO_LOGINS, 'chrome-account': '2', 'chrome-accounts': ['1'] })
+  await start($, clock)
+  await clock.advance(36_000)
+  const asked = await $.tool.check({ tool: 'mcp__claude-in-chrome__navigate', input: {} })
+  expect(asked.decision).toBe('deny')
+  expect(asked.reason).toBe("Claude in Chrome isn't connected as Claude account 2 (two@example.com) in this session yet: the account-rotator mod connects it at Claude's next browser call.")
+  await clock.advance(36_000)
+  expect(slots(w)).toEqual([])
+  expect(w.submitted).toEqual([])
+})
+
+test('Use now pressed on a pane drawn before Connect began waits it out: the visit isn\'t moved, nor the press undone', async ($, on) => {
+  const w = fresh()
+  w.chrome = { extensions: ['', SLOT2] }
+  await bothRoomy(w)
+  const clock = world(on, w, { ...TWO_LOGINS, 'chrome-account': '2', 'chrome-accounts': ['1'] })
+  await start($, clock)
+  await clock.advance(36_000)
+  const pane = await mountPane($)
+  expect(await pane.find({ key: 'use-2' })).toBeDefined()
+  // Claude's browser call has Connect run; the pane is as drawn before.
+  await browse($, 'navigate')
+  await pane.press({ key: 'use-2' })
+  await clock.settle()
+  expect(w.toasts).toContain('Claude in Chrome is connecting, which takes under a minute: press again once it is done.')
+  await clock.advance(36_000)
+  await clock.advance(36_000)
+  // One visit, there and back: the press moved nothing.
+  expect(slots(w)).toEqual([SLOT2, ''])
+  await pane.unmount()
+})
+
+test('a Stop at the prompt, with no turn running, leaves Claude waiting on Chrome to carry on once it\'s connected', async ($, on) => {
+  const w = fresh()
+  w.chrome = { extensions: ['', SLOT2] }
+  await bothRoomy(w)
+  const clock = world(on, w, { ...TWO_LOGINS, 'chrome-account': '2', 'chrome-accounts': ['1'] })
+  await start($, clock)
+  await clock.advance(36_000)
+  expect(refusal(await browse($, 'navigate'))).toMatch(HELD_AS_TWO)
+  await clock.settle()
+  await $.session.stop({ isTurnRunning: false })
+  await clock.advance(72_000)
+  expect(w.submitted).toEqual(['Claude in Chrome is connected as Claude account 2 (two@example.com). Continue where you left off.'])
+})
+
 // Fable has a week of its own inside the account's week: Fable use counts toward both, other models toward the week alone.
 
-/** Account 1, Claude Code's login, with 20% of its week left but its Fable week at 96%; account 2 has room in both. */
+/** Account 1, Claude Code's login, with 20% of its week left but its Fable week at 99%; account 2 has room in both. */
 async function fableWorld(on: Parameters<typeof world>[0], model: string): Promise<{ w: World; clock: MockClock; slot2: string }> {
   const w = fresh()
   const slot2 = `${HOME}/.claude/accounts/2`
@@ -2615,7 +3099,7 @@ async function fableWorld(on: Parameters<typeof world>[0], model: string): Promi
   w.keychain[await keychainItem(slot2)] = blob('tok-2')
   w.usage['tok-1'] = [null, 80, '2026-10-13T03:00:00Z']
   w.usage['tok-2'] = [null, 10, '2026-10-18T03:00:00Z']
-  w.fable = { 'tok-1': 96, 'tok-2': 5 }
+  w.fable = { 'tok-1': 99, 'tok-2': 5 }
   const clock = world(on, w, { accounts: [{ id: '1', slot: '', email: '1@example.com' }, { id: '2', slot: slot2, email: '2@example.com' }] })
   return { w, clock, slot2 }
 }
@@ -2630,12 +3114,12 @@ async function requestOn($: Engine, clock: MockClock, model: string, agentId?: s
   await clock.settle()
 }
 
-test('a Fable session moves once its account\'s Fable week reaches 95%, though its week has room', async ($, on) => {
+test('a Fable session moves once its account\'s Fable week reaches 99%, though its week has room', async ($, on) => {
   const { w, clock, slot2 } = await fableWorld(on, 'claude-fable-5-2')
   await start($, clock)
   expect(w.envSets).toEqual([{ name: 'CLAUDE_SECURESTORAGE_CONFIG_DIR', value: slot2 }])
   await clock.advance(36_000)
-  expect(w.toasts.filter(t => /^Switched to Claude account 2 .*: account 1 has 4% of its Fable week left\.$/.test(t))).toHaveLength(1)
+  expect(w.toasts.filter(t => /^Switched to Claude account 2 .*: account 1 has 1% of its Fable week left\.$/.test(t))).toHaveLength(1)
 })
 
 test('an Opus session stays on an account whose Fable week is spent while its week has room', async ($, on) => {
@@ -2673,7 +3157,7 @@ test('a /model to Fable moves the session as it is made, before its next request
   expect(w.envSets).toEqual([{ name: 'CLAUDE_SECURESTORAGE_CONFIG_DIR', value: slot2 }])
 })
 
-test('a Fable session at work, its responses reporting the week all along, still has its Fable week read, and moves once that reaches 95%', async ($, on) => {
+test('a Fable session at work, its responses reporting the week all along, still has its Fable week read, and moves once that reaches 99%', async ($, on) => {
   const { w, clock, slot2 } = await fableWorld(on, 'claude-fable-5-2')
   w.keychain['Claude Code-credentials'] = blob('tok-1', NOW + 24 * HOUR)
   w.keychain[await keychainItem(slot2)] = blob('tok-2', NOW + 24 * HOUR)
@@ -2691,7 +3175,7 @@ test('a Fable session at work, its responses reporting the week all along, still
   }
   await work(12)
   expect(w.envSets).toEqual([])
-  w.fable = { 'tok-1': 96, 'tok-2': 5 }
+  w.fable = { 'tok-1': 99, 'tok-2': 5 }
   await work(12)
   expect(w.envSets).toEqual([{ name: 'CLAUDE_SECURESTORAGE_CONFIG_DIR', value: slot2 }])
 })
@@ -2709,10 +3193,10 @@ test('a response\'s reading keeps the Fable week another window read since: save
   const clock = world(on, w, TWO_LOGINS)
   await start($, clock)
   expect(shared['usage:1']).toMatchObject({ models: { Fable: { pct: 60 } }, usageAt: NOW })
-  // Another window's usage check, 20 seconds on, finds the Fable week at 96%.
+  // Another window's usage check, 20 seconds on, finds the Fable week at 99%.
   await clock.advance(20_000)
   const week = { pct: 80, resetsAt: '2026-10-13T03:00:00Z' }
-  const read = { models: { Fable: { pct: 96, resetsAt: '2026-10-13T03:00:00Z' } }, usageAt: NOW + 20_000 }
+  const read = { models: { Fable: { pct: 99, resetsAt: '2026-10-13T03:00:00Z' } }, usageAt: NOW + 20_000 }
   shared['usage:1'] = read
   shared['reading:1'] = { sevenDay: week, ...read, at: NOW + 20_000 }
   // This window's next response reports the week alone, before the minute's sync brought the other's reading in.
@@ -2737,7 +3221,7 @@ test('a reading a window on an older version stored, without the Fable week, doe
     ...TWO_LOGINS,
     // The older window's, a moment ago; beside it what the usage endpoint last told a window on this version.
     'reading:1': { sevenDay: { pct: 80, resetsAt: '2026-10-13T03:00:00Z' }, at: NOW - 10_000 },
-    'usage:1': { models: { Fable: { pct: 96, resetsAt: '2026-10-13T03:00:00Z' } }, usageAt: NOW - 60_000 },
+    'usage:1': { models: { Fable: { pct: 99, resetsAt: '2026-10-13T03:00:00Z' } }, usageAt: NOW - 60_000 },
   })
   await start($, clock)
   expect(w.usageAsked).toEqual(['tok-2'])
@@ -2780,18 +3264,19 @@ test('a response keeps the Fable week the usage check read, and the pane shows i
   const pane = await mountPane($)
   const row = (await pane.find({ key: 'account-1' }))?.text ?? ''
   expect(row).toMatch(/week▰{6}▱{4} 59% left.*Fable▰{4}▱{6} 40% left/)
-  expect(await pane.find({ text: /or 5% of its Fable week, as this session uses Fable\) left/ })).toBeDefined()
+  // The week's leave mark covers the Fable week too, as this session uses Fable.
+  expect(await pane.find({ type: 'Text', text: 'left, its Fable week too' })).toBeDefined()
   await pane.unmount()
 })
 
 test('a Fable session\'s footer shows each account\'s fuller week, and with every Fable week spent the band says so', async ($, on) => {
   const { w, clock } = await fableWorld(on, 'claude-fable-5-2')
-  w.fable = { 'tok-1': 96, 'tok-2': 97 }
+  w.fable = { 'tok-1': 99, 'tok-2': 99.5 }
   await start($, clock)
   expect(w.envSets).toEqual([])
   const footer = await $.ui.mount({ plugin: 'account-rotator', surface: 'terminal', component: 'SessionMode', props: { modes: [] } })
-  // Account 1's week has 20% left, its Fable week 4%: the footer shows 4%.
-  expect((await footer.find(GLYPHS))?.text).toMatch(/ 4% $/)
+  // Account 1's week has 20% left, its Fable week 1%: the footer shows 1%.
+  expect((await footer.find(GLYPHS))?.text).toMatch(/ 1% $/)
   await footer.unmount()
   const band = await $.ui.mount({ plugin: 'account-rotator', surface: 'terminal', component: 'AbovePrompt', props: BAND_PROPS })
   expect((await band.find({ text: /^Every Claude account is near its/ }))?.text).toMatch(/^Every Claude account is near its Fable limit; the next frees up in /)
@@ -2805,13 +3290,13 @@ test('a Fable session\'s footer shows nothing to serve right now on an account w
   w.keychain[await keychainItem(SLOT2)] = blob('tok-2')
   w.usage['tok-1'] = [30, 50]
   w.usage['tok-2'] = [20, 30]
-  w.fable = { 'tok-1': 96, 'tok-2': 97 }
+  w.fable = { 'tok-1': 99, 'tok-2': 99.5 }
   const clock = world(on, w, TWO_LOGINS)
   await start($, clock)
   expect(w.envSets).toEqual([])
   const footer = await $.ui.mount({ plugin: 'account-rotator', surface: 'terminal', component: 'SessionMode', props: { modes: [] } })
-  // Account 1 has 70% of its 5-hour window left, but its Fable week is spent: none right now, over the Fable week's 4%.
-  expect((await footer.find(GLYPHS))?.text).toMatch(/ 0% \n.* 4% $/)
+  // Account 1 has 70% of its 5-hour window left, but its Fable week is spent: none right now, over the Fable week's 1%.
+  expect((await footer.find(GLYPHS))?.text).toMatch(/ 0% \n.* 1% $/)
   await footer.unmount()
 })
 
@@ -2847,7 +3332,7 @@ test('with Claude Code\'s login picked to start on, the default, a new session s
   await clock.advance(36_000)
   expect(w.envSets).toEqual([])
   const pane = await mountPane($)
-  expect(await pane.find({ text: /New sessions start on it\./ })).toBeDefined()
+  expect(await pickedIn(pane, 'start-on')).toBe('login')
   await pane.unmount()
 })
 
@@ -2859,8 +3344,7 @@ test('with a fresh 5-hour window picked, a new session moves where one hasn\'t s
   await clock.advance(36_000)
   expect(w.toasts.filter(t => /^Switched to/.test(t))).toEqual([expect.stringMatching(/^Switched to Claude account 2 .*: its 5-hour window hadn't started\.$/)])
   const pane = await mountPane($)
-  expect(await pane.find({ text: /New sessions start on an account whose 5-hour window hasn't started, the one whose week resets soonest\./ })).toBeDefined()
-  expect(await pane.find({ text: /New sessions start on an account with a fresh 5-hour window, or on it when none has one\./ })).toBeDefined()
+  expect(await pickedIn(pane, 'start-on')).toBe('fresh')
   await pane.unmount()
 })
 
@@ -3070,8 +3554,175 @@ test('a reading Anthropic\'s rate limit keeps old says its age, with no word of 
   await pane.unmount()
 })
 
-test('a switch that does not take, where pointing the session back fails too, shows in use the account responses still come from', async ($, on) => {
+// ---------------------------------------------------------------- a fresh session in the window; reloads; races
+
+/**
+ * Claude Code empties every plugin's state when a /clear, /resume or /branch
+ * ends the window's session, and goes on under the new one with no
+ * session.start: the view reads as never written until the mod writes it.
+ */
+function wipeable(on: On): () => void {
+  let isWiped = false
+  on('state.get', { plugin: 'account-rotator' }, (_$, e, next) => {
+    if (!isWiped || e.key !== 'view') return next(e)
+    return Promise.resolve(next(e)).then(stored => (stored.value === undefined ? stored : { value: { ...stored.value, value: undefined } }))
+  })
+  on('state.set', { plugin: 'account-rotator' }, (_$, e, next) => {
+    if (e.key === 'view') isWiped = false
+    return next(e)
+  })
+  return () => {
+    isWiped = true
+  }
+}
+
+const mountFooter = ($: Engine) => $.ui.mount({ plugin: 'account-rotator', surface: 'terminal', component: 'SessionMode', props: { modes: [] } })
+
+/** A session end for each way a window starts a fresh session, and the SessionStart that follows. */
+async function restartAs($: Engine, source: 'clear' | 'resume' | 'fork', wipe: () => void): Promise<void> {
+  await $.session.end({ reason: source === 'clear' ? 'clear' : 'resume', sessionId: 'session-1', resume: { id: 'session-1' } })
+  wipe()
+  await $.classic.SessionStart({ source, session_id: 'session-2' })
+}
+
+for (const source of ['clear', 'resume', 'fork'] as const) {
+  test(`a /${source === 'fork' ? 'branch' : source}, which empties the mod's state and starts no session, leaves the window's footer drawn and its account in use: a response's usage lands under it, and the window stays put`, async ($, on) => {
+    const w = fresh()
+    w.keychain['Claude Code-credentials'] = blob('tok-1')
+    w.keychain[await keychainItem(SLOT2)] = blob('tok-2')
+    w.usage['tok-1'] = [92, 40]
+    w.usage['tok-2'] = [10, 30]
+    w.owners = { 'tok-1': 'one@example.com', 'tok-2': 'two@example.com' }
+    const shared: Record<string, unknown> = {}
+    w.shared = shared
+    const clock = world(on, w, TWO_LOGINS)
+    const wipe = wipeable(on)
+    await start($, clock)
+    await clock.advance(36_000)
+    expect(slots(w)).toEqual([SLOT2])
+    await restartAs($, source, wipe)
+    await clock.settle()
+    const footer = await mountFooter($)
+    const drawn = (await footer.find(GLYPHS))?.text
+    await footer.unmount()
+    w.limits = [
+      { kind: 'five_hour', percentUsed: 15, resetsAt: '2026-10-12T12:00:00Z' },
+      { kind: 'seven_day', percentUsed: 31, resetsAt: '2026-10-18T03:00:00Z' },
+    ]
+    await request($, clock)
+    await $.session.measure({ context: { window: 200_000 }, rateLimits: w.limits, changed: ['rateLimits'] })
+    await clock.settle()
+    const fives = { one: (shared['reading:1'] as { fiveHour?: { pct: number } } | undefined)?.fiveHour?.pct, two: (shared['reading:2'] as { fiveHour?: { pct: number } } | undefined)?.fiveHour?.pct }
+    await clock.advance(70_000)
+    const later = await mountFooter($)
+    const drawnLater = (await later.find(GLYPHS))?.text
+    await later.unmount()
+    expect({ drawn, fives, drawnLater, slots: slots(w) }).toEqual({
+      drawn: ' ⣀│⣷│  90% \n ▅│▆│  70% ',
+      fives: { one: 92, two: 15 },
+      drawnLater: ' ⣀│⣷│  85% \n ▅│▆│  69% ',
+      slots: [SLOT2],
+    })
+  })
+}
+
+test('a window Claude Code stopped from switching stays stopped through a /clear while Claude Code still refuses, told once; once the new session may switch, the rotation moves it again', async ($, on) => {
   const w = fresh()
+  w.refuseEnv = true
+  w.keychain['Claude Code-credentials'] = blob('tok-1')
+  w.keychain[await keychainItem(SLOT2)] = blob('tok-2')
+  w.usage['tok-1'] = [20, 40]
+  w.usage['tok-2'] = [10, 30]
+  const clock = world(on, w, TWO_LOGINS)
+  const wipe = wipeable(on)
+  await start($, clock)
+  const notice = (t: string) => /^Can't switch accounts in this session/.test(t)
+  expect(w.toasts.filter(notice)).toHaveLength(1)
+  w.sessionId = 'session-2'
+  await restartAs($, 'clear', wipe)
+  await clock.advance(60_000)
+  const blocked = await mountFooter($)
+  expect(await blocked.find({ key: 'switch-blocked' })).toBeDefined()
+  await blocked.unmount()
+  expect(w.toasts.filter(notice)).toHaveLength(1)
+  // The way back it names is the new conversation's.
+  const pane = await mountPane($)
+  expect(await pane.find({ type: 'Text', text: /claude --resume session-2\./ })).toBeDefined()
+  await pane.unmount()
+  w.refuseEnv = false
+  await restartAs($, 'clear', wipe)
+  await clock.advance(60_000)
+  const free = await mountFooter($)
+  expect(await free.find({ key: 'switch-blocked' })).toBeUndefined()
+  await free.unmount()
+  w.usage['tok-1'] = [95, 41]
+  await clock.advance(10 * 60_000)
+  expect(slots(w)).toEqual([SLOT2])
+})
+
+test('a reload of the mod leaves Claude in Chrome connected as it was: no second visit, no reconnect', async ($, on) => {
+  const w = fresh()
+  w.chrome = { extensions: [SLOT2] }
+  w.keychain['Claude Code-credentials'] = blob('tok-1')
+  w.keychain[await keychainItem(SLOT2)] = blob('tok-2')
+  w.usage['tok-1'] = [20, 30]
+  w.usage['tok-2'] = [40, 30]
+  const clock = world(on, w, { ...TWO_LOGINS, 'chrome-account': '2', 'chrome-accounts': ['2'] })
+  await start($, clock)
+  await clock.advance(36_000)
+  expect(slots(w)).toEqual([SLOT2, ''])
+  expect(w.chromeAsked).toEqual([SLOT2])
+  await start($, clock)
+  await clock.advance(36_000)
+  expect({ slots: slots(w), commands: w.commands, asked: w.chromeAsked }).toEqual({ slots: [SLOT2, ''], commands: [], asked: [SLOT2] })
+})
+
+test('a reload in the middle of Connect\'s visit, which ends the visit, leaves no Connecting mark', async ($, on) => {
+  const w = fresh()
+  w.keychain['Claude Code-credentials'] = blob('tok-1')
+  w.keychain[await keychainItem(SLOT2)] = blob('tok-2')
+  w.usage['tok-1'] = [20, 30]
+  w.usage['tok-2'] = [40, 30]
+  const clock = world(on, w, TWO_LOGINS)
+  // The code before the reload had set the mark; its visit went with it.
+  let isLeft = false
+  on('state.get', { plugin: 'account-rotator' }, (_$, e, next) => {
+    if (!isLeft || e.key !== 'view') return next(e)
+    return Promise.resolve(next(e)).then(stored => (stored.value === undefined ? stored : { value: { ...stored.value, value: { ...(stored.value.value as Record<string, unknown>), chromeConnecting: '2' } } }))
+  })
+  on('state.set', { plugin: 'account-rotator' }, (_$, e, next) => {
+    if (e.key === 'view') isLeft = false
+    return next(e)
+  })
+  await start($, clock)
+  isLeft = true
+  await start($, clock)
+  const band = await mountBand($)
+  expect(await band.find({ type: 'Text', text: /Connecting Chrome/ })).toBeUndefined()
+  await band.unmount()
+})
+
+test('a /clear while the switch for a turn cut by the usage limit lands sends no Continue into the fresh conversation', async ($, on) => {
+  const w = fresh()
+  w.keychain['Claude Code-credentials'] = blob('tok-1')
+  w.keychain[await keychainItem(SLOT2)] = blob('tok-2')
+  w.usage['tok-1'] = [60, 40]
+  w.usage['tok-2'] = [10, 30]
+  const clock = world(on, w, TWO_LOGINS)
+  const wipe = wipeable(on)
+  await start($, clock)
+  w.usage['tok-1'] = [100, 41]
+  await $.classic.StopFailure({ error: 'rate_limit' })
+  await clock.settle()
+  expect(slots(w)).toEqual([SLOT2])
+  await clock.advance(10_000)
+  await restartAs($, 'clear', wipe)
+  await clock.advance(36_000)
+  expect(w.submitted).toEqual([])
+})
+
+/** A switch that doesn't take, Claude Code still sending login 1's sign-in, and pointing back fails. */
+async function stuckOnOne(on: On, $: Engine, w: World): Promise<MockClock> {
   w.keychain['Claude Code-credentials'] = blob('tok-1')
   w.keychain[await keychainItem(SLOT2)] = blob('tok-2')
   w.usage['tok-1'] = [93, 40]
@@ -3085,57 +3736,31 @@ test('a switch that does not take, where pointing the session back fails too, sh
     { kind: 'five_hour', percentUsed: 93, resetsAt: '2026-10-12T12:00:00Z' },
     { kind: 'seven_day', percentUsed: 40, resetsAt: '2026-10-18T03:00:00Z' },
   ]
-  w.envFails = true
-  await clock.advance(5 * 60_000)
-  await request($, clock)
-  await $.session.measure({ context: { window: 200_000 }, rateLimits: w.limits, changed: ['rateLimits'] })
-  await clock.settle()
-  expect(slots(w)).toEqual([SLOT2])
-  expect(w.toasts.filter(t => /shows in use again/.test(t))).toEqual([])
-  expect(w.toasts.filter(t => /^The switch to Claude account 2 has not shown in responses, and the session could not be pointed back: responses still use account 1 .*, so it shows in use\.$/.test(t))).toHaveLength(1)
-  const pane = await mountPane($)
-  expect((await pane.find({ key: 'account-1' }))?.text).toMatch(/● in use/)
-  expect((await pane.find({ key: 'account-2' }))?.text).not.toMatch(/● in use/)
-  await pane.unmount()
-})
+  return clock
+}
 
-test('each move of the session to another account is kept in the store, with what caused it and the slot the session then points at', async ($, on) => {
-  const w = fresh()
-  w.keychain['Claude Code-credentials'] = blob('tok-1')
-  w.keychain[await keychainItem(SLOT2)] = blob('tok-2')
-  w.usage['tok-1'] = [20, 30]
-  w.usage['tok-2'] = [10, 30]
-  w.owners = { 'tok-1': 'one@example.com', 'tok-2': 'two@example.com' }
-  const shared: Record<string, unknown> = {}
-  w.shared = shared
-  const clock = world(on, w, TWO_LOGINS)
-  await start($, clock)
-  const pane = await mountPane($)
-  await pane.press({ key: 'use-2' })
-  await clock.settle()
-  await pane.unmount()
-  expect(shared['moves:session-1']).toEqual([
-    expect.objectContaining({ at: NOW, cause: 'start', to: '1', slot: '' }),
-    expect.objectContaining({ cause: 'you picked it', from: '1', to: '2', slot: SLOT2 }),
-  ])
-})
-
-test('the moves of each session are kept under its own id, and those of a session that last moved over 30 days ago are dropped', async ($, on) => {
-  const w = fresh()
-  w.keychain['Claude Code-credentials'] = blob('tok-1')
-  w.usage['tok-1'] = [20, 30]
-  const DAY = 24 * 60 * 60_000
-  const recent = [{ at: NOW - 29 * DAY, cause: 'start', to: '1', slot: '' }]
-  const shared: Record<string, unknown> = {}
-  w.shared = shared
-  const clock = world(on, w, {
-    'moves:session-old': [{ at: NOW - 31 * DAY, cause: 'start', to: '1', slot: '' }],
-    'moves:session-recent': recent,
+for (const how of ['fails', 'is refused'] as const) {
+  test(`a switch that does not take, where pointing the session back ${how} too, says it could not point it back, and shows in use the account responses still come from`, async ($, on) => {
+    const w = fresh()
+    const clock = await stuckOnOne(on, $, w)
+    if (how === 'fails') w.envFails = true
+    else w.refuseEnv = true
+    await clock.advance(5 * 60_000)
+    await request($, clock)
+    await $.session.measure({ context: { window: 200_000 }, rateLimits: w.limits, changed: ['rateLimits'] })
+    await clock.settle()
+    const pane = await mountPane($)
+    const one = (await pane.find({ key: 'account-1' }))?.text
+    await pane.unmount()
+    expect({
+      slots: slots(w),
+      saidBack: w.toasts.filter(t => /shows in use again/.test(t)).length,
+      saidNotBack: w.toasts.filter(t => /could not be pointed back/.test(t)).length,
+      saidBlocked: w.toasts.filter(t => /^Can't switch accounts in this session/.test(t)).length,
+      oneInUse: /● in use/.test(one ?? ''),
+    }).toEqual({ slots: [SLOT2], saidBack: 0, saidNotBack: 1, saidBlocked: how === 'fails' ? 0 : 1, oneInUse: true })
   })
-  await start($, clock)
-  expect(Object.keys(shared).filter(key => key.startsWith('moves:')).sort()).toEqual(['moves:session-1', 'moves:session-recent'])
-  expect(shared['moves:session-recent']).toEqual(recent)
-})
+}
 
 test('the check at a start that a session may switch does not undo a switch asked for meanwhile', async ($, on) => {
   const w = fresh()
@@ -3168,12 +3793,12 @@ test('the check at a start that a session may switch does not undo a switch aske
   await clock.settle()
   await clock.advance(36_000)
   await pane.redraw()
-  expect(slots(w)).toEqual([SLOT2])
-  expect((await pane.find({ key: 'account-2' }))?.text).toMatch(/● in use/)
+  const two = (await pane.find({ key: 'account-2' }))?.text
   await pane.unmount()
+  expect({ slots: slots(w), twoInUse: /● in use/.test(two ?? '') }).toEqual({ slots: [SLOT2], twoInUse: true })
 })
 
-test('a start that runs while a switch is made, as after /clear, shows the account the session ends on', async ($, on) => {
+test('a start that runs while a switch is made shows the account the session ends on', async ($, on) => {
   const w = fresh()
   w.keychain['Claude Code-credentials'] = blob('tok-1')
   w.keychain[await keychainItem(SLOT2)] = blob('tok-2')
@@ -3204,7 +3829,261 @@ test('a start that runs while a switch is made, as after /clear, shows the accou
   await clock.settle()
   await clock.advance(36_000)
   await pane.redraw()
-  expect((await pane.find({ key: 'account-2' }))?.text).toMatch(/● in use/)
-  expect((await pane.find({ key: 'account-1' }))?.text).not.toMatch(/● in use/)
+  const one = (await pane.find({ key: 'account-1' }))?.text
+  const two = (await pane.find({ key: 'account-2' }))?.text
+  await pane.unmount()
+  expect({ slots: slots(w), oneInUse: /● in use/.test(one ?? ''), twoInUse: /● in use/.test(two ?? '') }).toEqual({ slots: [SLOT2], oneInUse: false, twoInUse: true })
+})
+
+// Claude Code's account question: from 2.1.339 on, Claude Code can ask the person before a conversation goes on as
+// another account than the one it started on, unless CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG was on as it started. It
+// sends nothing ("This session belongs to another account"), and at the next message asks, Exit Claude Code first.
+
+/** Claude Code's StopFailure as it sends nothing, asking before the conversation goes on as the account in use. */
+const OWNER_REFUSAL = {
+  error: 'invalid_request',
+  last_assistant_message: 'This session belongs to another account, so nothing was sent. Send a message to choose which account to use.',
+} as const
+
+/** What a window where Claude Code can ask says above the prompt, and as a toast as it opens: one short sentence, and the README's section on it. */
+const MAY_ASK_TEXT = 'Account rotator can\'t switch accounts automatically until CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 is set.'
+const MAY_ASK = `${MAY_ASK_TEXT} See https://github.com/ivokund/claude-account-rotator#claude-codes-account-question`
+
+test('without CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG, on Claude Code 2.1.339 or later, a window says in one short line that the rotation needs it, the pane says how, and the rotation still tries', async ($, on) => {
+  const w = fresh()
+  w.asksAccount = true
+  await spentOne(w)
+  const clock = world(on, w, TWO_LOGINS)
+  await start($, clock)
+  expect(w.toasts.filter(t => t === MAY_ASK)).toHaveLength(1)
+  expect(w.notified).toEqual([])
+  // Claude Code may not ask here: its rollout turns the question on account by account.
+  expect(slots(w)).toEqual([SLOT2])
+  const band = await mountBand($)
+  expect(await band.find({ type: 'Text', text: `⚠ ${MAY_ASK}` })).toBeDefined()
+  await band.unmount()
+  const footer = await mountFooter($)
+  expect((await footer.find({ type: 'Text', text: '⚠' }))?.props).toMatchObject({ color: 'warning' })
+  await footer.press({ key: 'switch-asks' })
+  await clock.settle()
+  expect(w.panes).toEqual(['claude-accounts'])
+  await footer.unmount()
+  // The pane's box: the problem in a sentence, the README's section, the line to add and where, and the restart.
+  const pane = await mountPane($)
+  expect(await pane.find({ type: 'Text', text: ' ⚠ Account switching ' })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: "Since 2.1.339, Claude Code asks before a conversation goes on as another account, and sends nothing until you answer, so the rotation can't switch accounts automatically." })).toBeDefined()
+  expect((await pane.find({ type: 'Link' }))?.props).toMatchObject({ href: 'https://github.com/ivokund/claude-account-rotator#claude-codes-account-question' })
+  expect(await pane.find({ type: 'Text', text: 'To fix it, add this line under "env" in ~/.claude/settings.json:' })).toBeDefined()
+  expect((await pane.findAll({ type: 'Code' })).map(c => c.props.source)).toEqual(['"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1"', 'claude --resume session-1'])
+  // The rotation still tries: its settings stand as they were.
+  expect(await pickedIn(pane, 'rotate-to')).toBe('reset')
+  await pane.unmount()
+})
+
+test('with the variable in the settings since the window started, the line above the prompt says a restart is all that\'s left, from the next minute on', async ($, on) => {
+  const w = fresh()
+  w.asksAccount = true
+  await bothRoomy(w)
+  const clock = world(on, w, TWO_LOGINS)
+  await start($, clock)
+  w.settings = { env: { CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG: '1' } }
+  await clock.advance(61_000)
+  const band = await mountBand($)
+  expect(
+    await band.find({
+      type: 'Text',
+      text: '⚠ Account rotator can\'t switch accounts automatically in this window until it restarts (quit, then claude --resume session-1). See https://github.com/ivokund/claude-account-rotator#claude-codes-account-question',
+    }),
+  ).toBeDefined()
+  await band.unmount()
+  const pane = await mountPane($)
+  expect(await pane.find({ type: 'Text', text: 'Your settings have CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG now.' })).toBeDefined()
+  expect((await pane.findAll({ type: 'Code' })).map(c => c.props.source)).toEqual(['claude --resume session-1'])
+  await pane.unmount()
+})
+
+test('with CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG on as Claude Code reads its switches (true counts), the window rotates and says nothing of the question', async ($, on) => {
+  const w = fresh()
+  w.asksAccount = true
+  w.env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG = 'true'
+  await spentOne(w)
+  const clock = world(on, w, TWO_LOGINS)
+  await start($, clock)
+  expect(slots(w)).toEqual([SLOT2])
+  expect(w.toasts.filter(t => /CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG/.test(t))).toEqual([])
+  const footer = await mountFooter($)
+  expect(await footer.find({ key: 'switch-asks' })).toBeUndefined()
+  await footer.unmount()
+})
+
+test('a value Claude Code doesn\'t read as on, as 0, leaves the question on', async ($, on) => {
+  const w = fresh()
+  w.asksAccount = true
+  w.env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG = '0'
+  await bothRoomy(w)
+  const clock = world(on, w, TWO_LOGINS)
+  await start($, clock)
+  expect(w.toasts.filter(t => t === MAY_ASK)).toHaveLength(1)
+})
+
+test('Claude Code before 2.1.339 doesn\'t ask: the window rotates and says nothing of the question', async ($, on) => {
+  const w = fresh()
+  w.asksAccount = true
+  w.version = '2.1.338'
+  await spentOne(w)
+  const clock = world(on, w, TWO_LOGINS)
+  await start($, clock)
+  expect(slots(w)).toEqual([SLOT2])
+  expect(w.toasts.filter(t => /CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG/.test(t))).toEqual([])
+})
+
+test('a session with nobody at it, as claude -p, rotates and says nothing of the question', async ($, on) => {
+  const w = fresh()
+  w.asksAccount = true
+  await spentOne(w)
+  const clock = world(on, w, TWO_LOGINS)
+  await startHeadless($, clock)
+  expect(slots(w)).toEqual([SLOT2])
+  expect(w.toasts.filter(t => /CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG/.test(t))).toEqual([])
+})
+
+test('where Claude Code sends nothing after a switch the rotation made, the window goes back and Claude carries on once that lands; the rotation leaves that window be after, and says so once it runs out', async ($, on) => {
+  const w = fresh()
+  w.asksAccount = true
+  await spentOne(w)
+  const clock = world(on, w, TWO_LOGINS)
+  await start($, clock)
+  expect(slots(w)).toEqual([SLOT2])
+  await clock.advance(36_000)
+  await request($, clock)
+  await $.classic.StopFailure(OWNER_REFUSAL)
+  await clock.settle()
+  expect(slots(w)).toEqual([SLOT2, ''])
+  const back =
+    'Account rotator: Claude Code sent nothing as account 2, as it asks first, so this window is back on account 1 and Claude carries on in about 30 seconds. The rotation won\'t switch it again.'
+  expect(w.toasts.filter(t => t === back)).toHaveLength(1)
+  expect(w.notified.filter(t => t === back)).toHaveLength(1)
+  // A subagent's request made before the move back lands is refused too: that only waits.
+  await clock.advance(5_000)
+  await $.classic.StopFailure(OWNER_REFUSAL)
+  await clock.settle()
+  expect(slots(w)).toEqual([SLOT2, ''])
+  expect(w.submitted).toEqual([])
+  await clock.advance(31_000)
+  expect(w.submitted).toEqual([CONTINUE_OWNER])
+  // Claude's carrying on isn't the person's: account 1, spent, stays in use, said once.
+  await $.turn.start({ turnId: 'turn-2', text: CONTINUE_OWNER })
+  await clock.advance(21 * 60_000)
+  expect(slots(w)).toEqual([SLOT2, ''])
+  const stuck = 'Account rotator: account 1 is out of usage, and Claude Code asks before this conversation goes on as another. Use now next to account 2 and send a message, then pick "Copy to … and continue".'
+  expect(w.toasts.filter(t => t === stuck)).toHaveLength(1)
+  expect(w.notified.filter(t => t === stuck)).toHaveLength(1)
+  const band = await mountBand($)
+  expect(await band.find({ type: 'Text', text: `⚠ ${stuck}` })).toBeDefined()
+  await band.unmount()
+  // The box says it asked, and how Use now still moves it; the rotation's rule, which no longer holds here, is gone.
+  const pane = await mountPane($)
+  expect(await pane.find({ type: 'Text', text: 'Claude Code asked before this conversation went on as another account, so the rotation leaves this window where it is.' })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: 'Use now still moves it: send a message, then pick "Copy to … and continue".' })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: /^Once the account in use has/ })).toBeUndefined()
+  await pane.unmount()
+})
+
+test('where Claude Code asks though the variable was on as it started, the window goes back the same, and says nothing to set', async ($, on) => {
+  const w = fresh()
+  await spentOne(w)
+  const clock = world(on, w, TWO_LOGINS)
+  await start($, clock)
+  await clock.advance(36_000)
+  await request($, clock)
+  await $.classic.StopFailure(OWNER_REFUSAL)
+  await clock.settle()
+  expect(slots(w)).toEqual([SLOT2, ''])
+  await clock.advance(36_000)
+  expect(w.submitted).toEqual([CONTINUE_OWNER])
+  const pane = await mountPane($)
+  expect(await pane.find({ type: 'Text', text: /^Claude Code asked before this conversation went on as another account, though CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG was set as it started/ })).toBeDefined()
+  expect(await pane.findAll({ type: 'Code' })).toEqual([])
+  await pane.unmount()
+})
+
+test('where Claude Code can ask, Start on a fresh 5-hour window still moves a new window, before its first message', async ($, on) => {
+  const { w, store } = await threeLogins({ '1': [30, 40, LATER_WEEK], '2': [0, 10, SOON], '3': [0, 20, LATER_WEEK] })
+  w.asksAccount = true
+  const clock = world(on, w, { ...store, 'start-on': 'fresh' })
+  await start($, clock)
+  expect(slots(w)).toEqual([SLOT2])
+})
+
+test('where Claude Code can ask, Use now moves the window and says which answer goes on; the turn Claude Code sends nothing for leaves it there', async ($, on) => {
+  const w = fresh()
+  w.asksAccount = true
+  await bothRoomy(w)
+  const clock = world(on, w, TWO_LOGINS)
+  await start($, clock)
+  const pane = await mountPane($)
+  await pane.press({ key: 'use-2' })
+  await clock.settle()
+  await pane.unmount()
+  expect(slots(w)).toEqual([SLOT2])
+  const picked = 'Account rotator: if Claude Code asks at your next message, "Copy to … and continue" goes on as account 2. Exit Claude Code, its first answer, and Esc close the window.'
+  expect(w.toasts.filter(t => t === picked)).toHaveLength(1)
+  await clock.advance(36_000)
+  await $.classic.StopFailure(OWNER_REFUSAL)
+  await clock.settle()
+  await clock.advance(36_000)
+  expect(slots(w)).toEqual([SLOT2])
+  expect(w.submitted).toEqual([])
+  expect(w.toasts.filter(t => /sent nothing/.test(t))).toEqual([])
+})
+
+test('a turn Claude Code sends nothing for after Use now, though the variable is on and the switch was seen to land, leaves the pick where it is and says what to pick', async ($, on) => {
+  const w = fresh()
+  await bothRoomy(w)
+  w.owners = { 'tok-1': 'one@example.com', 'tok-2': 'two@example.com' }
+  const clock = world(on, w, TWO_LOGINS)
+  await start($, clock)
+  const pane = await mountPane($)
+  await pane.press({ key: 'use-2' })
+  await clock.settle()
+  await pane.unmount()
+  expect(slots(w)).toEqual([SLOT2])
+  // Claude Code is seen sending account 2's sign-in: the switch has landed, and nothing is pending any more.
+  await clock.advance(36_000)
+  await request($, clock)
+  await $.session.measure({ context: { window: 200_000 }, rateLimits: [{ kind: 'five_hour', percentUsed: 11, resetsAt: '2026-10-12T12:00:00Z' }], changed: ['rateLimits'] })
+  await clock.settle()
+  expect(w.toasts).toContainEqual(expect.stringMatching(/^Switched to Claude account 2/))
+  await $.classic.StopFailure(OWNER_REFUSAL)
+  await clock.settle()
+  await clock.advance(36_000)
+  expect(slots(w)).toEqual([SLOT2])
+  expect(w.submitted).toEqual([])
+  expect(w.toasts).toContainEqual(
+    'Account rotator: Claude Code sent nothing as account 2, as it asks first. At your next message, "Copy to … and continue" goes on as account 2. Exit Claude Code, its first answer, and Esc close the window.',
+  )
+})
+
+test('in a window where Claude Code asked, a browser call off the Chrome extension\'s account says how to have it connected, and nothing moves', async ($, on) => {
+  const w = fresh()
+  w.asksAccount = true
+  w.chrome = { extensions: [SLOT2] }
+  // Account 2 spent, as another session read it: the window doesn't visit it as it opens.
+  await spentTwo(w)
+  const spent = { fiveHour: { pct: 100, resetsAt: '2026-10-12T12:00:00Z' }, sevenDay: { pct: 30, resetsAt: '2026-10-18T03:00:00Z' }, at: NOW - 60_000 }
+  const clock = world(on, w, { ...TWO_LOGINS, 'chrome-account': '2', 'chrome-accounts': ['2'], 'reading:2': spent, 'health:2': { kind: 'ok' } })
+  await start($, clock)
+  await clock.advance(36_000)
+  expect(w.chromeAsked).toEqual([])
+  await $.classic.StopFailure(OWNER_REFUSAL)
+  await clock.settle()
+  const called = await browse($, 'tabs_context_mcp')
+  expect(refusal(called) ?? called.text).toMatch(
+    /Claude Code asks the user before this conversation goes on as another account\. Tell the user: To let the rotation switch this window, add "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1" under "env" in ~\/\.claude\/settings\.json, then quit .*, then run: claude --resume session-1\. That brings this conversation back with Chrome connected\./,
+  )
+  expect(slots(w)).toEqual([])
+  const pane = await mountPane($)
+  expect(await pane.find({ key: 'chrome-use-2' })).toBeUndefined()
+  expect(await pane.find({ type: 'Text', text: "⚠ The mod doesn't move this window to account 2 (two@example.com): Claude Code asks first, as the box at the top says." })).toBeDefined()
   await pane.unmount()
 })
